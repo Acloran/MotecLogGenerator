@@ -61,13 +61,20 @@ class MotecBeaconTests(unittest.TestCase):
             ld_path = Path(temp_dir) / "session.ld"
             ld_path.write_bytes(b"ld")
 
-            ldx_path = write_motec_beacon_file(str(ld_path), [5.0, 15.0, 25.0])
+            ldx_path = write_motec_beacon_file(
+                str(ld_path),
+                [5.0, 15.0, 25.0],
+                [[7.5, 17.5], [12.5, 22.5]],
+            )
 
             self.assertEqual(str(ld_path.with_suffix(".ldx")), ldx_path)
             text = Path(ldx_path).read_text(encoding="utf-8")
             self.assertIn('MarkerGroup Name="Beacons"', text)
             self.assertIn('ClassName="BCN"', text)
+            self.assertIn('ClassName="SPLTBCN"', text)
             self.assertIn('Time="5000000.000000"', text)
+            self.assertIn('Time="7500000.000000"', text)
+            self.assertIn('Time="22500000.000000"', text)
             self.assertIn('String Id="Total Laps" Value="4"', text)
             self.assertIn('String Id="Fastest Time" Value="0:10.000"', text)
 

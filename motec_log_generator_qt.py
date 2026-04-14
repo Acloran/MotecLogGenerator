@@ -20,6 +20,7 @@ except ImportError as exc:
 from motec_beacons import (
     beacon_preview_rows,
     build_gps_trace,
+    detect_beacon_crossings,
     downsample_points,
     format_lap_time,
     lat_lon_to_xy,
@@ -135,6 +136,16 @@ class QtFileItem:
             return format_bytes(os.path.getsize(self.path))
         except OSError:
             return "-"
+
+
+@dataclass
+class BeaconDefinitionRow:
+    key: tuple[str, int | None]
+    label: str
+    role: str
+    file_count: int
+    crossing_count: int
+    notes: str
 
 
 class WorkerSignals(QtCore.QObject):
@@ -376,9 +387,38 @@ class LapPreviewTableWidget(QtWidgets.QTableWidget):
         self.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeToContents)
-        self.setMinimumHeight(250)
-        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setMinimumHeight(320)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+
+
+class BeaconDefinitionTableWidget(QtWidgets.QTableWidget):
+    delete_pressed = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(0, 5, parent)
+        self.setObjectName("SegmentTable")
+        self.setHorizontalHeaderLabels(["Beacon", "Role", "Files", "Crossings", "Notes"])
+        self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.verticalHeader().setVisible(False)
+        self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        self.setMinimumHeight(220)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+
+    def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
+            self.delete_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class BeaconMapWidget(QtWidgets.QWidget):
@@ -392,14 +432,15 @@ class BeaconMapWidget(QtWidgets.QWidget):
         self.subtitle = "Select one or more files with GPS to begin."
         self.placeholder = "Select files with Latitude and Longitude channels."
         self.map_traces = []
-        self.drawn_line = None
+        self.overlay_lines = []
         self._drag_start = None
         self._drag_end = None
         self._data_bounds = None
+        self.pending_line_color = APP_WARNING
 
     def clear_map(self, placeholder, subtitle=""):
         self.map_traces = []
-        self.drawn_line = None
+        self.overlay_lines = []
         self._drag_start = None
         self._drag_end = None
         self._data_bounds = None
@@ -407,14 +448,15 @@ class BeaconMapWidget(QtWidgets.QWidget):
         self.subtitle = subtitle
         self.update()
 
-    def set_map(self, map_traces, *, title, subtitle, placeholder="", drawn_line=None):
+    def set_map(self, map_traces, *, title, subtitle, placeholder="", overlay_lines=None, pending_line_color=APP_WARNING):
         self.map_traces = list(map_traces)
         self.title = title
         self.subtitle = subtitle
         self.placeholder = placeholder
-        self.drawn_line = drawn_line
+        self.overlay_lines = list(overlay_lines or [])
         self._drag_start = None
         self._drag_end = None
+        self.pending_line_color = pending_line_color
         self._data_bounds = self._compute_bounds()
         self.update()
 
@@ -439,13 +481,14 @@ class BeaconMapWidget(QtWidgets.QWidget):
         for trace in self.map_traces:
             x_values.extend(trace["x"])
             y_values.extend(trace["y"])
-            for crossing_x, crossing_y in trace.get("crossings", []):
+            for crossing in trace.get("crossings", []):
+                if isinstance(crossing, dict):
+                    crossing_x = crossing["x"]
+                    crossing_y = crossing["y"]
+                else:
+                    crossing_x, crossing_y = crossing
                 x_values.append(crossing_x)
                 y_values.append(crossing_y)
-
-        if self.drawn_line is not None:
-            x_values.extend([self.drawn_line[0], self.drawn_line[2]])
-            y_values.extend([self.drawn_line[1], self.drawn_line[3]])
 
         if not x_values or not y_values:
             return None
@@ -578,20 +621,43 @@ class BeaconMapWidget(QtWidgets.QWidget):
             crossing_brush = QtGui.QBrush(QtGui.QColor(trace["color"]))
             painter.setBrush(crossing_brush)
             painter.setPen(QtCore.Qt.NoPen)
-            for crossing_x, crossing_y in trace.get("crossings", []):
+            for crossing in trace.get("crossings", []):
+                if isinstance(crossing, dict):
+                    crossing_x = crossing["x"]
+                    crossing_y = crossing["y"]
+                    crossing_color = crossing.get("color", trace["color"])
+                    crossing_radius = crossing.get("radius", 4.5)
+                else:
+                    crossing_x, crossing_y = crossing
+                    crossing_color = trace["color"]
+                    crossing_radius = 4.5
                 crossing_point = self._world_to_screen(crossing_x, crossing_y)
-                painter.drawEllipse(crossing_point, 4.5, 4.5)
+                painter.setBrush(QtGui.QColor(crossing_color))
+                painter.drawEllipse(crossing_point, crossing_radius, crossing_radius)
 
-        line_points = self.drawn_line
+        for overlay_line in self.overlay_lines:
+            points = overlay_line["points"]
+            line_color = QtGui.QColor(overlay_line.get("color", APP_WARNING))
+            line_width = float(overlay_line.get("width", 3.0))
+            if overlay_line.get("selected"):
+                line_width += 1.6
+            start_point = self._world_to_screen(points[0], points[1])
+            end_point = self._world_to_screen(points[2], points[3])
+            painter.setPen(QtGui.QPen(line_color, line_width))
+            painter.drawLine(start_point, end_point)
+            painter.setBrush(line_color)
+            painter.setPen(QtCore.Qt.NoPen)
+            point_radius = 5.0 if overlay_line.get("selected") else 4.0
+            painter.drawEllipse(start_point, point_radius, point_radius)
+            painter.drawEllipse(end_point, point_radius, point_radius)
+
         if self._drag_start is not None and self._drag_end is not None:
             line_points = (self._drag_start[0], self._drag_start[1], self._drag_end[0], self._drag_end[1])
-
-        if line_points is not None:
             start_point = self._world_to_screen(line_points[0], line_points[1])
             end_point = self._world_to_screen(line_points[2], line_points[3])
-            painter.setPen(QtGui.QPen(QtGui.QColor(APP_WARNING), 3.0))
+            painter.setPen(QtGui.QPen(QtGui.QColor(self.pending_line_color), 3.0))
             painter.drawLine(start_point, end_point)
-            painter.setBrush(QtGui.QColor(APP_WARNING))
+            painter.setBrush(QtGui.QColor(self.pending_line_color))
             painter.setPen(QtCore.Qt.NoPen)
             painter.drawEllipse(start_point, 4.0, 4.0)
             painter.drawEllipse(end_point, 4.0, 4.0)
@@ -641,7 +707,6 @@ class BeaconMapWidget(QtWidgets.QWidget):
             self.update()
             return
 
-        self.drawn_line = (start_x, start_y, end_x, end_y)
         self.line_drawn.emit(start_x, start_y, end_x, end_y)
         self.update()
 
@@ -986,6 +1051,10 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.segment_table_updating = False
         self.pending_segment_active = False
         self.pending_segment_values = [None, None]
+        self.beacon_draw_mode = "replace_primary"
+        self.beacon_definition_rows = []
+        self.beacon_definition_table_updating = False
+        self.beacon_selected_key = None
         self.generation_running = False
         self.closed = False
         self.preview_pool = QtCore.QThreadPool(self)
@@ -1087,6 +1156,11 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             }
             QPushButton:hover, QToolButton:hover {
                 background: #243345;
+            }
+            QPushButton:checked, QToolButton:checked {
+                background: #2f7cff;
+                border-color: #2f7cff;
+                color: white;
             }
             QPushButton:disabled, QToolButton:disabled {
                 background: #1a2330;
@@ -1501,20 +1575,26 @@ class MotecQtWindow(QtWidgets.QMainWindow):
 
         self.beacon_card = FloatingCard(
             "GPS Beacons",
-            "Select one or more prepared files, draw a single cross-track line, and the selected logs will all use that same beacon placement.",
+            "Select one or more prepared files, draw one primary start-finish line, then add any number of secondary split lines for distance synchronization.",
         )
         beacon_layout.addWidget(self.beacon_card, 1)
 
         beacon_header = QtWidgets.QHBoxLayout()
         beacon_header.setSpacing(10)
-        self.beacon_files_chip = InfoChip("Files 0")
-        self.beacon_crossings_chip = InfoChip("Beacons 0")
-        self.beacon_laps_chip = InfoChip("Full Laps 0")
-        self.clear_beacon_button = QtWidgets.QPushButton("Clear Selected")
+        self.beacon_primary_mode_button = QtWidgets.QPushButton("Set Primary")
+        self.beacon_primary_mode_button.setCheckable(True)
+        self.beacon_primary_mode_button.clicked.connect(lambda: self._set_beacon_draw_mode("replace_primary"))
+        self.beacon_secondary_mode_button = QtWidgets.QPushButton("Add Secondary")
+        self.beacon_secondary_mode_button.setCheckable(True)
+        self.beacon_secondary_mode_button.clicked.connect(lambda: self._set_beacon_draw_mode("add_secondary"))
+        self.beacon_replace_button = QtWidgets.QPushButton("Replace Selected")
+        self.beacon_replace_button.setCheckable(True)
+        self.beacon_replace_button.clicked.connect(lambda: self._set_beacon_draw_mode("replace_selected"))
+        self.clear_beacon_button = QtWidgets.QPushButton("Clear All")
         self.clear_beacon_button.clicked.connect(self._clear_selected_beacons)
-        beacon_header.addWidget(self.beacon_files_chip)
-        beacon_header.addWidget(self.beacon_crossings_chip)
-        beacon_header.addWidget(self.beacon_laps_chip)
+        beacon_header.addWidget(self.beacon_primary_mode_button)
+        beacon_header.addWidget(self.beacon_secondary_mode_button)
+        beacon_header.addWidget(self.beacon_replace_button)
         beacon_header.addStretch(1)
         beacon_header.addWidget(self.clear_beacon_button)
         self.beacon_card.add_layout(beacon_header)
@@ -1524,31 +1604,81 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_card.add_widget(self.beacon_map_widget, 1)
 
         self.beacon_hint = QtWidgets.QLabel(
-            "Draw a short line across the track near start-finish. Every time a selected trace crosses it, a MoTeC beacon will be written to the companion .ldx file."
+            "Draw a short line across the track near start-finish for the primary beacon. After that, switch to secondary mode to add split beacons without replacing the lap beacon."
         )
         self.beacon_hint.setObjectName("CardSubtitle")
         self.beacon_hint.setWordWrap(True)
         self.beacon_card.body_layout.insertWidget(2, self.beacon_hint)
 
+        beacon_stats_layout = QtWidgets.QHBoxLayout()
+        beacon_stats_layout.setSpacing(10)
+        self.beacon_files_chip = InfoChip("Files 0")
+        self.beacon_primary_chip = InfoChip("Primary 0")
+        self.beacon_secondary_chip = InfoChip("Secondary 0")
+        self.beacon_laps_chip = InfoChip("Full Laps 0")
+        beacon_stats_layout.addWidget(self.beacon_files_chip)
+        beacon_stats_layout.addWidget(self.beacon_primary_chip)
+        beacon_stats_layout.addWidget(self.beacon_secondary_chip)
+        beacon_stats_layout.addWidget(self.beacon_laps_chip)
+        beacon_stats_layout.addStretch(1)
+        self.beacon_card.body_layout.insertLayout(3, beacon_stats_layout)
+
+        beacon_sidebar = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        beacon_sidebar.setChildrenCollapsible(False)
+        beacon_sidebar.setHandleWidth(18)
+        beacon_layout.addWidget(beacon_sidebar)
+
+        self.beacon_list_card = FloatingCard(
+            "Beacon Lines",
+            "Select a saved beacon row to replace, delete, or reorder it. The lap preview below always follows the primary start-finish beacon.",
+        )
+        self.beacon_list_summary = QtWidgets.QLabel("No beacons are saved yet.")
+        self.beacon_list_summary.setObjectName("CardSubtitle")
+        self.beacon_list_summary.setWordWrap(True)
+        self.beacon_list_card.add_widget(self.beacon_list_summary)
+
+        beacon_list_actions = QtWidgets.QHBoxLayout()
+        beacon_list_actions.setSpacing(10)
+        self.beacon_delete_button = QtWidgets.QPushButton("Delete")
+        self.beacon_delete_button.clicked.connect(self._delete_selected_beacon)
+        self.beacon_move_up_button = QtWidgets.QPushButton("Move Up")
+        self.beacon_move_up_button.clicked.connect(lambda: self._move_selected_beacon(-1))
+        self.beacon_move_down_button = QtWidgets.QPushButton("Move Down")
+        self.beacon_move_down_button.clicked.connect(lambda: self._move_selected_beacon(1))
+        beacon_list_actions.addWidget(self.beacon_delete_button)
+        beacon_list_actions.addWidget(self.beacon_move_up_button)
+        beacon_list_actions.addWidget(self.beacon_move_down_button)
+        beacon_list_actions.addStretch(1)
+        self.beacon_list_card.add_layout(beacon_list_actions)
+
+        self.beacon_definition_table = BeaconDefinitionTableWidget()
+        self.beacon_definition_table.itemSelectionChanged.connect(self._on_beacon_definition_selection_changed)
+        self.beacon_definition_table.delete_pressed.connect(self._delete_selected_beacon)
+        self.beacon_list_card.add_widget(self.beacon_definition_table, 1)
+        beacon_sidebar.addWidget(self.beacon_list_card)
+
         self.beacon_table_card = FloatingCard(
             "Lap Preview",
-            "Rows below are full laps only: each one runs from one beacon crossing to the next within a file.",
+            "Rows below are full laps only: each one runs from one primary start-finish crossing to the next within a file.",
         )
-        self.beacon_table_card.setMinimumWidth(360)
-        self.beacon_table_card.setMaximumWidth(430)
-        beacon_layout.addWidget(self.beacon_table_card)
+        self.beacon_table_card.setMinimumWidth(560)
+        beacon_sidebar.addWidget(self.beacon_table_card)
 
-        self.beacon_summary = QtWidgets.QLabel("Draw a beacon line to preview laps.")
+        self.beacon_summary = QtWidgets.QLabel("Draw a primary start-finish beacon to preview laps.")
         self.beacon_summary.setObjectName("CardSubtitle")
         self.beacon_summary.setWordWrap(True)
         self.beacon_table_card.add_widget(self.beacon_summary)
 
         self.beacon_table = LapPreviewTableWidget()
         self.beacon_table_card.add_widget(self.beacon_table, 1)
+        beacon_sidebar.setStretchFactor(0, 42)
+        beacon_sidebar.setStretchFactor(1, 58)
+        beacon_sidebar.setSizes([260, 420])
         beacon_layout.setStretch(0, 100)
-        beacon_layout.setStretch(1, 32)
+        beacon_layout.setStretch(1, 56)
 
         self._set_editor_enabled(False, single_preview=False)
+        self._sync_beacon_draw_mode_buttons()
         self._update_undo_button_state()
 
     def _scroll_wrapper(self, widget):
@@ -1954,7 +2084,15 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         ):
             button.setEnabled(trim_enabled)
         self.segment_table.setEnabled(trim_enabled)
+        self.beacon_primary_mode_button.setEnabled(beacon_enabled)
+        self.beacon_secondary_mode_button.setEnabled(beacon_enabled)
+        self.beacon_replace_button.setEnabled(beacon_enabled)
+        self.beacon_delete_button.setEnabled(beacon_enabled)
+        self.beacon_move_up_button.setEnabled(beacon_enabled)
+        self.beacon_move_down_button.setEnabled(beacon_enabled)
+        self.beacon_definition_table.setEnabled(beacon_enabled)
         self.clear_beacon_button.setEnabled(beacon_enabled)
+        self._refresh_beacon_action_state()
 
     def _mark_metadata_dirty(self, field_name):
         self.metadata_dirty_fields.add(field_name)
@@ -2026,6 +2164,68 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             gps_pairs.append((item, gps_trace))
         return gps_pairs, skipped
 
+    def _current_beacon_mode(self):
+        return self.beacon_draw_mode
+
+    def _current_beacon_line_color(self):
+        if self._current_beacon_mode() == "add_secondary":
+            return APP_SUCCESS
+        if self._current_beacon_mode() == "replace_selected":
+            selected_definition = self._selected_beacon_definition()
+            if selected_definition is not None and selected_definition.key[0] == "secondary":
+                return APP_SUCCESS
+        return APP_WARNING
+
+    def _sync_beacon_draw_mode_buttons(self):
+        mode = self._current_beacon_mode()
+        self.beacon_primary_mode_button.setChecked(mode == "replace_primary")
+        self.beacon_secondary_mode_button.setChecked(mode == "add_secondary")
+        self.beacon_replace_button.setChecked(mode == "replace_selected")
+
+    def _selected_beacon_definition(self):
+        row_index = self.beacon_definition_table.currentRow()
+        if 0 <= row_index < len(self.beacon_definition_rows):
+            return self.beacon_definition_rows[row_index]
+        selected_key = self.beacon_selected_key
+        if selected_key is None:
+            return None
+        for row in self.beacon_definition_rows:
+            if row.key == selected_key:
+                return row
+        return None
+
+    def _set_beacon_draw_mode(self, mode):
+        if mode == "replace_selected" and self._selected_beacon_definition() is None:
+            self.progress_summary.setText("Select a saved beacon row first, then choose Replace Selected.")
+            return
+        self.beacon_draw_mode = mode
+        self._sync_beacon_draw_mode_buttons()
+        self._refresh_beacon_action_state()
+        self._refresh_beacon_editor()
+
+    def _refresh_beacon_action_state(self):
+        selected_definition = self._selected_beacon_definition()
+        has_selected_definition = selected_definition is not None
+        selected_items = self._selected_items()
+        has_selected_items = bool(selected_items)
+        self.beacon_replace_button.setEnabled(has_selected_items and has_selected_definition)
+        self.beacon_delete_button.setEnabled(has_selected_items and has_selected_definition)
+        can_reorder_secondary = (
+            has_selected_items
+            and selected_definition is not None
+            and selected_definition.key[0] == "secondary"
+            and self._shared_secondary_beacon_lines(selected_items) is not None
+        )
+        secondary_count = len(self._shared_secondary_beacon_lines(selected_items) or [])
+        secondary_index = selected_definition.key[1] if can_reorder_secondary else None
+        self.beacon_move_up_button.setEnabled(can_reorder_secondary and secondary_index is not None and secondary_index > 0)
+        self.beacon_move_down_button.setEnabled(
+            can_reorder_secondary and secondary_index is not None and secondary_index < (secondary_count - 1)
+        )
+        if not has_selected_definition and self._current_beacon_mode() == "replace_selected":
+            self.beacon_draw_mode = "replace_primary"
+            self._sync_beacon_draw_mode_buttons()
+
     def _shared_beacon_line(self, items):
         lines = [item.settings.beacon_line for item in items if item.settings.beacon_line is not None]
         if not lines or len(lines) != len(items):
@@ -2035,16 +2235,127 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             return first_line
         return None
 
-    def _beacon_reference(self, gps_pairs, geo_line=None):
+    def _shared_secondary_beacon_lines(self, items):
+        if not items:
+            return []
+
+        line_sets = [list(getattr(item.settings, "secondary_beacon_lines", []) or []) for item in items]
+        first_lines = line_sets[0]
+        if all(lines == first_lines for lines in line_sets[1:]):
+            return first_lines
+        return None
+
+    def _beacon_reference(self, gps_pairs):
         latitudes = [trace.latitudes[0] for _item, trace in gps_pairs]
         longitudes = [trace.longitudes[0] for _item, trace in gps_pairs]
-        if geo_line is not None:
-            latitudes.extend([geo_line[0], geo_line[2]])
-            longitudes.extend([geo_line[1], geo_line[3]])
         return (
             sum(latitudes) / max(1, len(latitudes)),
             sum(longitudes) / max(1, len(longitudes)),
         )
+
+    def _secondary_crossings_for_lines(self, traces, geo_lines):
+        crossings_by_file = {}
+        for trace in traces:
+            crossings = []
+            for line_index, geo_line in enumerate(geo_lines or []):
+                crossings.extend((line_index, crossing) for crossing in detect_beacon_crossings(trace, geo_line))
+            crossings_by_file[trace.name] = crossings
+        return crossings_by_file
+
+    def _secondary_crossing_totals(self, secondary_lines, secondary_crossings_by_file):
+        totals = [0 for _unused in secondary_lines or []]
+        for crossings in secondary_crossings_by_file.values():
+            for line_index, _crossing in crossings:
+                if 0 <= line_index < len(totals):
+                    totals[line_index] += 1
+        return totals
+
+    def _build_beacon_definition_rows(
+        self,
+        gps_pairs,
+        primary_line,
+        secondary_lines,
+        primary_crossings_by_file,
+        secondary_crossings_by_file,
+    ):
+        rows = []
+        file_count = len(gps_pairs)
+        if primary_line is not None:
+            rows.append(
+                BeaconDefinitionRow(
+                    key=("primary", None),
+                    label="Start/Finish",
+                    role="Primary",
+                    file_count=file_count,
+                    crossing_count=sum(len(crossings) for crossings in primary_crossings_by_file.values()),
+                    notes="Defines the lap boundaries used by the preview list.",
+                )
+            )
+
+        for line_index, crossing_total in enumerate(
+            self._secondary_crossing_totals(secondary_lines or [], secondary_crossings_by_file),
+            start=1,
+        ):
+            rows.append(
+                BeaconDefinitionRow(
+                    key=("secondary", line_index - 1),
+                    label="Split %d" % line_index,
+                    role="Secondary",
+                    file_count=file_count,
+                    crossing_count=crossing_total,
+                    notes="Intermediate split beacon for distance synchronization.",
+                )
+            )
+        return rows
+
+    def _populate_beacon_definition_table(self, rows):
+        selected_key = self.beacon_selected_key
+        current_row = self.beacon_definition_table.currentRow()
+        if 0 <= current_row < len(self.beacon_definition_rows):
+            selected_key = self.beacon_definition_rows[current_row].key
+
+        self.beacon_definition_rows = list(rows)
+        self.beacon_definition_table_updating = True
+        self.beacon_definition_table.blockSignals(True)
+        try:
+            self.beacon_definition_table.setRowCount(0)
+            for row_index, row in enumerate(rows):
+                self.beacon_definition_table.insertRow(row_index)
+                values = [
+                    row.label,
+                    row.role,
+                    str(row.file_count),
+                    str(row.crossing_count),
+                    row.notes,
+                ]
+                for column, text in enumerate(values):
+                    self.beacon_definition_table.setItem(row_index, column, QtWidgets.QTableWidgetItem(text))
+            target_row = None
+            if selected_key is not None:
+                for row_index, row in enumerate(rows):
+                    if row.key == selected_key:
+                        target_row = row_index
+                        break
+            if target_row is None and rows:
+                target_row = 0
+            if target_row is not None:
+                self.beacon_definition_table.setCurrentCell(target_row, 0)
+                self.beacon_definition_table.selectRow(target_row)
+                self.beacon_selected_key = rows[target_row].key
+            else:
+                self.beacon_selected_key = None
+        finally:
+            self.beacon_definition_table.blockSignals(False)
+            self.beacon_definition_table_updating = False
+        self._refresh_beacon_action_state()
+
+    def _on_beacon_definition_selection_changed(self):
+        if self.beacon_definition_table_updating:
+            return
+        selected_definition = self._selected_beacon_definition()
+        self.beacon_selected_key = selected_definition.key if selected_definition is not None else None
+        self._refresh_beacon_action_state()
+        self._refresh_beacon_editor()
 
     def _populate_beacon_table(self, preview_rows):
         self.beacon_table.setRowCount(0)
@@ -2062,16 +2373,62 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         if preview_rows:
             self.beacon_table.setCurrentCell(0, 0)
 
-    def _render_beacon_preview(self, selected_items, gps_pairs, skipped, geo_line, preview_rows, crossings_by_file):
+    def _render_beacon_preview(
+        self,
+        selected_items,
+        gps_pairs,
+        skipped,
+        primary_line,
+        secondary_lines,
+        preview_rows,
+        primary_crossings_by_file,
+        secondary_crossings_by_file,
+    ):
+        current_mode = self._current_beacon_mode()
+        selected_key = self.beacon_selected_key
+        if current_mode == "add_secondary":
+            active_placeholder = "Draw a short line across the track to add a secondary split beacon."
+            self.beacon_hint.setText(
+                "Secondary mode adds another split line without replacing the primary start-finish beacon. "
+                "Set a shared primary line first, then keep drawing additional split lines as needed."
+            )
+        elif current_mode == "replace_selected":
+            if selected_key == ("primary", None):
+                active_placeholder = "Draw a new line to replace the selected primary start-finish beacon."
+                self.beacon_hint.setText(
+                    "Replace Selected mode is active for the primary start-finish beacon. "
+                    "Draw a new line on the map to move that lap beacon."
+                )
+            elif selected_key and selected_key[0] == "secondary":
+                active_placeholder = "Draw a new line to replace the selected secondary split beacon."
+                self.beacon_hint.setText(
+                    "Replace Selected mode is active for the highlighted secondary split beacon. "
+                    "Draw a new line on the map to move that split."
+                )
+            else:
+                active_placeholder = "Select a saved beacon row first, then draw a replacement line."
+                self.beacon_hint.setText(
+                    "Select a saved beacon row in the Beacon Lines table, then draw a new line to replace it."
+                )
+        else:
+            active_placeholder = "Draw a short line across the track to set the primary lap beacon."
+            self.beacon_hint.setText(
+                "Primary mode replaces the shared start-finish beacon for every selected file. "
+                "Use secondary mode after that to add split beacons while keeping the lap beacon in place."
+            )
+
         if not selected_items:
             self.beacon_map_widget.clear_map(
                 "Select one or more prepared files with GPS to place beacons.",
                 "The beacon workflow follows the queue selection.",
             )
-            self.beacon_summary.setText("Draw a beacon line to preview laps.")
+            self.beacon_summary.setText("Draw a primary start-finish beacon to preview laps.")
+            self.beacon_list_summary.setText("No beacons are saved yet.")
             self.beacon_files_chip.setText("Files 0")
-            self.beacon_crossings_chip.setText("Beacons 0")
+            self.beacon_primary_chip.setText("Primary 0")
+            self.beacon_secondary_chip.setText("Secondary 0")
             self.beacon_laps_chip.setText("Full Laps 0")
+            self._populate_beacon_definition_table([])
             self._populate_beacon_table([])
             return
 
@@ -2082,29 +2439,64 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 skipped_detail,
             )
             self.beacon_summary.setText(skipped_detail)
+            self.beacon_list_summary.setText(skipped_detail)
             self.beacon_files_chip.setText("Files %d" % len(selected_items))
-            self.beacon_crossings_chip.setText("Beacons 0")
+            self.beacon_primary_chip.setText("Primary 0")
+            self.beacon_secondary_chip.setText("Secondary 0")
             self.beacon_laps_chip.setText("Full Laps 0")
+            self._populate_beacon_definition_table([])
             self._populate_beacon_table([])
             return
 
-        reference_latitude, reference_longitude = self._beacon_reference(gps_pairs, geo_line)
+        primary_mismatch = primary_line is None and any(item.settings.beacon_line for item in selected_items)
+        secondary_mismatch = secondary_lines is None and any(
+            getattr(item.settings, "secondary_beacon_lines", []) for item in selected_items
+        )
+
+        reference_latitude, reference_longitude = self._beacon_reference(gps_pairs)
         map_traces = []
-        preview_crossings = 0
+        primary_crossings_total = 0
+        secondary_crossings_total = 0
         palette = ("#5aa6ff", "#49c075", "#ffb14a", "#ff6b6b", "#9d7dff", "#45c3ff")
+        secondary_palette = ("#49c075", "#40b36f", "#45c3ff", "#9d7dff", "#5aa6ff", "#ffb14a")
         for index, (_item, trace) in enumerate(gps_pairs):
             x_values, y_values = project_trace(trace, reference_latitude, reference_longitude)
             x_values, y_values = downsample_points(x_values, y_values)
             crossings = []
-            for crossing in crossings_by_file.get(trace.name, []):
+            for crossing in primary_crossings_by_file.get(trace.name, []):
                 crossing_x, crossing_y = lat_lon_to_xy(
                     crossing.latitude,
                     crossing.longitude,
                     reference_latitude,
                     reference_longitude,
                 )
-                crossings.append((crossing_x, crossing_y))
-            preview_crossings += len(crossings)
+                crossings.append(
+                    {
+                        "x": crossing_x,
+                        "y": crossing_y,
+                        "color": APP_WARNING,
+                        "radius": 4.8,
+                    }
+                )
+            primary_crossings_total += len(primary_crossings_by_file.get(trace.name, []))
+
+            for line_index, crossing in secondary_crossings_by_file.get(trace.name, []):
+                crossing_x, crossing_y = lat_lon_to_xy(
+                    crossing.latitude,
+                    crossing.longitude,
+                    reference_latitude,
+                    reference_longitude,
+                )
+                crossings.append(
+                    {
+                        "x": crossing_x,
+                        "y": crossing_y,
+                        "color": secondary_palette[line_index % len(secondary_palette)],
+                        "radius": 4.0,
+                    }
+                )
+            secondary_crossings_total += len(secondary_crossings_by_file.get(trace.name, []))
+
             map_traces.append(
                 {
                     "name": trace.name,
@@ -2115,16 +2507,47 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 }
             )
 
-        drawn_line = None
-        if geo_line is not None:
-            drawn_line = project_geo_line(geo_line, reference_latitude, reference_longitude)
+        overlay_lines = []
+        if primary_line is not None:
+            overlay_lines.append(
+                {
+                    "points": project_geo_line(primary_line, reference_latitude, reference_longitude),
+                    "color": APP_WARNING,
+                    "width": 3.4,
+                    "selected": selected_key == ("primary", None),
+                }
+            )
+        if secondary_lines not in (None, []):
+            for line_index, geo_line in enumerate(secondary_lines):
+                overlay_lines.append(
+                    {
+                        "points": project_geo_line(geo_line, reference_latitude, reference_longitude),
+                        "color": secondary_palette[line_index % len(secondary_palette)],
+                        "width": 2.8,
+                        "selected": selected_key == ("secondary", line_index),
+                    }
+                )
 
-        if geo_line is not None:
-            subtitle = "One drawn line is shared across %d selected file(s)." % len(gps_pairs)
-        elif any(item.settings.beacon_line for item in selected_items):
-            subtitle = "Selected files do not share one saved beacon line. Draw a new line to replace them."
+        beacon_definition_rows = self._build_beacon_definition_rows(
+            gps_pairs,
+            primary_line,
+            secondary_lines,
+            primary_crossings_by_file,
+            secondary_crossings_by_file,
+        )
+
+        if primary_line is not None:
+            subtitle = "One shared primary line is applied across %d selected file(s)." % len(gps_pairs)
+            if secondary_lines is None:
+                subtitle += "  •  Secondary split lines are not shared across the current selection."
+            elif secondary_lines:
+                subtitle += "  •  %d shared secondary line(s)." % len(secondary_lines)
+            else:
+                subtitle += "  •  No secondary split lines saved yet."
+        elif primary_mismatch:
+            subtitle = "Selected files do not share one saved primary line. Draw a new primary line to replace them."
         else:
-            subtitle = "Draw a cross-track line once and every selected file will preview against it."
+            subtitle = "Draw a primary start-finish line once and every selected file will preview against it."
         if skipped:
             subtitle += "  •  Skipped %d file(s) without GPS." % len(skipped)
 
@@ -2132,21 +2555,34 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             map_traces,
             title="GPS Beacon Map",
             subtitle=subtitle,
-            placeholder="Draw a short line across the track to create beacons.",
-            drawn_line=drawn_line,
+            placeholder=active_placeholder,
+            overlay_lines=overlay_lines,
+            pending_line_color=self._current_beacon_line_color(),
         )
 
         full_lap_count = len(preview_rows)
-        if geo_line is None:
-            summary = "Draw a line on the map to preview lap lengths and save beacons to the selected files."
+        if primary_line is None:
+            if primary_mismatch:
+                summary = "Selected files do not share a primary start-finish beacon. Draw a new primary line to replace them."
+            elif current_mode == "add_secondary":
+                summary = "Draw a primary start-finish line before adding secondary split beacons."
+            else:
+                summary = "Draw a primary line on the map to preview lap lengths and save the MoTeC lap beacon."
         elif preview_rows:
-            summary = "Previewing %d full lap(s) from %d beacon crossing(s) across %d file(s)." % (
+            summary = "Previewing %d full lap(s) from %d primary crossing(s) across %d file(s)." % (
                 full_lap_count,
-                preview_crossings,
+                primary_crossings_total,
                 len(gps_pairs),
             )
         else:
-            summary = "The current line did not create any full laps yet. You may only have one crossing per file."
+            summary = "The current primary line did not create any full laps yet. You may only have one primary crossing per file."
+        if secondary_lines:
+            summary += " %d shared secondary line(s) produced %d split crossing(s)." % (
+                len(secondary_lines),
+                secondary_crossings_total,
+            )
+        elif secondary_mismatch:
+            summary += " Secondary split lines are not shared across the current selection."
         if skipped:
             summary += " %d selected file(s) were skipped because GPS was unavailable." % len(skipped)
         lap_counts = {}
@@ -2158,61 +2594,243 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 for file_label, lap_count in lap_counts.items()
             )
 
+        if primary_mismatch:
+            beacon_list_summary = (
+                "Selected files do not share the same primary beacon yet. Draw a new primary line to bring them back into sync."
+            )
+        elif secondary_mismatch:
+            beacon_list_summary = (
+                "Selected files do not share the same secondary beacon set. Replace or clear them from a shared selection first."
+            )
+        elif not beacon_definition_rows:
+            beacon_list_summary = "No beacons are saved yet. Start by drawing a primary start-finish line."
+        else:
+            beacon_list_summary = (
+                "Select a beacon row to highlight it on the map, then use Replace Selected or Delete Selected to fine tune it."
+            )
+
         self.beacon_summary.setText(summary)
+        self.beacon_list_summary.setText(beacon_list_summary)
         self.beacon_files_chip.setText("Files %d" % len(gps_pairs))
-        self.beacon_crossings_chip.setText("Beacons %d" % preview_crossings)
+        self.beacon_primary_chip.setText("Primary %d" % primary_crossings_total)
+        self.beacon_secondary_chip.setText("Secondary %d" % secondary_crossings_total)
         self.beacon_laps_chip.setText("Full Laps %d" % full_lap_count)
+        self._populate_beacon_definition_table(beacon_definition_rows)
         self._populate_beacon_table(preview_rows)
 
     def _refresh_beacon_editor(self):
         selected_items = self._selected_items()
         gps_pairs, skipped = self._gps_traces_for_items(selected_items)
-        shared_line = self._shared_beacon_line(selected_items)
+        shared_primary_line = self._shared_beacon_line(selected_items)
+        shared_secondary_lines = self._shared_secondary_beacon_lines(selected_items)
         preview_rows = []
-        crossings_by_file = {}
-        if shared_line is not None and gps_pairs:
-            preview_rows, crossings_by_file = beacon_preview_rows(
-                [trace for _item, trace in gps_pairs],
-                shared_line,
+        primary_crossings_by_file = {}
+        secondary_crossings_by_file = {}
+        traces = [trace for _item, trace in gps_pairs]
+        if shared_primary_line is not None and gps_pairs:
+            preview_rows, primary_crossings_by_file = beacon_preview_rows(
+                traces,
+                shared_primary_line,
             )
+        if shared_secondary_lines not in (None, []) and gps_pairs:
+            secondary_crossings_by_file = self._secondary_crossings_for_lines(traces, shared_secondary_lines)
         self._render_beacon_preview(
             selected_items,
             gps_pairs,
             skipped,
-            shared_line,
+            shared_primary_line,
+            shared_secondary_lines,
             preview_rows,
-            crossings_by_file,
+            primary_crossings_by_file,
+            secondary_crossings_by_file,
         )
 
-    def _apply_beacon_line_to_selected(self, geo_line):
+    def _apply_primary_beacon_line_to_selected(self, geo_line):
         selected_items = self._selected_items()
         gps_pairs, skipped = self._gps_traces_for_items(selected_items)
         if not gps_pairs:
-            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], {})
+            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], [], {}, {})
             return
 
-        preview_rows, crossings_by_file = beacon_preview_rows(
+        _preview_rows, primary_crossings_by_file = beacon_preview_rows(
             [trace for _item, trace in gps_pairs],
             geo_line,
         )
-
         for item, trace in gps_pairs:
             item.settings.beacon_line = geo_line
-            item.settings.beacon_markers = [crossing.time for crossing in crossings_by_file.get(trace.name, [])]
+            item.settings.beacon_markers = [crossing.time for crossing in primary_crossings_by_file.get(trace.name, [])]
 
-        self._render_beacon_preview(
-            selected_items,
-            gps_pairs,
-            skipped,
-            geo_line,
-            preview_rows,
-            crossings_by_file,
-        )
+        self._refresh_beacon_editor()
         applied_files = len(gps_pairs)
         applied_beacons = sum(len(item.settings.beacon_markers) for item, _trace in gps_pairs)
         self.progress_summary.setText(
-            "Applied %d beacon(s) across %d selected file(s)." % (applied_beacons, applied_files)
+            "Applied %d primary beacon crossing(s) across %d selected file(s)." % (applied_beacons, applied_files)
         )
+
+    def _add_secondary_beacon_line_to_selected(self, geo_line):
+        selected_items = self._selected_items()
+        gps_pairs, skipped = self._gps_traces_for_items(selected_items)
+        if not gps_pairs:
+            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], [], {}, {})
+            return
+
+        crossings_by_file = self._secondary_crossings_for_lines(
+            [trace for _item, trace in gps_pairs],
+            [geo_line],
+        )
+        for item, trace in gps_pairs:
+            item.settings.secondary_beacon_lines = list(getattr(item.settings, "secondary_beacon_lines", []) or [])
+            item.settings.secondary_beacon_markers = [
+                list(beacon_times) for beacon_times in (getattr(item.settings, "secondary_beacon_markers", []) or [])
+            ]
+            item.settings.secondary_beacon_lines.append(geo_line)
+            item.settings.secondary_beacon_markers.append(
+                [crossing.time for _line_index, crossing in crossings_by_file.get(trace.name, [])]
+            )
+
+        self._refresh_beacon_editor()
+        applied_files = len(gps_pairs)
+        applied_beacons = sum(len(crossings_by_file.get(trace.name, [])) for _item, trace in gps_pairs)
+        self.progress_summary.setText(
+            "Added %d secondary beacon crossing(s) across %d selected file(s)." % (applied_beacons, applied_files)
+        )
+
+    def _replace_selected_beacon_line_on_selected(self, geo_line):
+        selected_definition = self._selected_beacon_definition()
+        if selected_definition is None:
+            self.progress_summary.setText("Select a saved beacon row first, then draw a replacement line.")
+            self._refresh_beacon_editor()
+            return
+
+        if selected_definition.key == ("primary", None):
+            self._apply_primary_beacon_line_to_selected(geo_line)
+            return
+
+        if selected_definition.key[0] != "secondary" or selected_definition.key[1] is None:
+            self.progress_summary.setText("The selected beacon row could not be replaced.")
+            self._refresh_beacon_editor()
+            return
+
+        secondary_index = int(selected_definition.key[1])
+        selected_items = self._selected_items()
+        gps_pairs, skipped = self._gps_traces_for_items(selected_items)
+        if not gps_pairs:
+            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], [], {}, {})
+            return
+
+        if self._shared_secondary_beacon_lines(selected_items) is None:
+            self.progress_summary.setText(
+                "Selected files do not share the same secondary beacon set. Align them before replacing one."
+            )
+            self._refresh_beacon_editor()
+            return
+
+        crossings_by_file = self._secondary_crossings_for_lines(
+            [trace for _item, trace in gps_pairs],
+            [geo_line],
+        )
+        for item, trace in gps_pairs:
+            secondary_lines = list(getattr(item.settings, "secondary_beacon_lines", []) or [])
+            secondary_markers = [
+                list(beacon_times) for beacon_times in (getattr(item.settings, "secondary_beacon_markers", []) or [])
+            ]
+            if secondary_index >= len(secondary_lines):
+                continue
+            secondary_lines[secondary_index] = geo_line
+            while len(secondary_markers) < len(secondary_lines):
+                secondary_markers.append([])
+            secondary_markers[secondary_index] = [crossing.time for _line_index, crossing in crossings_by_file.get(trace.name, [])]
+            item.settings.secondary_beacon_lines = secondary_lines
+            item.settings.secondary_beacon_markers = secondary_markers
+
+        self._refresh_beacon_editor()
+        self.progress_summary.setText("Replaced %s across %d selected file(s)." % (selected_definition.label, len(gps_pairs)))
+
+    def _delete_selected_beacon(self):
+        selected_definition = self._selected_beacon_definition()
+        selected_items = self._selected_items()
+        if selected_definition is None or not selected_items:
+            return
+
+        if selected_definition.key[0] == "secondary" and self._shared_secondary_beacon_lines(selected_items) is None:
+            self.progress_summary.setText(
+                "Selected files do not share the same secondary beacon set. Align them before deleting one."
+            )
+            self._refresh_beacon_editor()
+            return
+
+        self._push_undo_state()
+        if selected_definition.key == ("primary", None):
+            for item in selected_items:
+                item.settings.beacon_line = None
+                item.settings.beacon_markers = []
+            self.beacon_selected_key = None
+            self.beacon_draw_mode = "replace_primary"
+            self._sync_beacon_draw_mode_buttons()
+            self._refresh_beacon_editor()
+            self.progress_summary.setText("Deleted the shared primary start-finish beacon.")
+            return
+
+        secondary_index = int(selected_definition.key[1])
+        for item in selected_items:
+            secondary_lines = list(getattr(item.settings, "secondary_beacon_lines", []) or [])
+            secondary_markers = [
+                list(beacon_times) for beacon_times in (getattr(item.settings, "secondary_beacon_markers", []) or [])
+            ]
+            if secondary_index < len(secondary_lines):
+                secondary_lines.pop(secondary_index)
+            if secondary_index < len(secondary_markers):
+                secondary_markers.pop(secondary_index)
+            item.settings.secondary_beacon_lines = secondary_lines
+            item.settings.secondary_beacon_markers = secondary_markers
+        self.beacon_selected_key = None
+        self._refresh_beacon_editor()
+        self.progress_summary.setText("Deleted %s from the selected file(s)." % selected_definition.label)
+
+    def _move_selected_beacon(self, step):
+        selected_definition = self._selected_beacon_definition()
+        selected_items = self._selected_items()
+        if selected_definition is None or not selected_items:
+            return
+        if selected_definition.key[0] != "secondary" or selected_definition.key[1] is None:
+            self.progress_summary.setText("Only secondary split beacons can be rearranged.")
+            return
+        if self._shared_secondary_beacon_lines(selected_items) is None:
+            self.progress_summary.setText(
+                "Selected files do not share the same secondary beacon set. Align them before rearranging splits."
+            )
+            self._refresh_beacon_editor()
+            return
+
+        source_index = int(selected_definition.key[1])
+        target_index = source_index + int(step)
+        shared_lines = self._shared_secondary_beacon_lines(selected_items) or []
+        if not (0 <= target_index < len(shared_lines)):
+            return
+
+        self._push_undo_state()
+        for item in selected_items:
+            secondary_lines = list(getattr(item.settings, "secondary_beacon_lines", []) or [])
+            secondary_markers = [
+                list(beacon_times) for beacon_times in (getattr(item.settings, "secondary_beacon_markers", []) or [])
+            ]
+            secondary_lines[source_index], secondary_lines[target_index] = (
+                secondary_lines[target_index],
+                secondary_lines[source_index],
+            )
+            if len(secondary_markers) < len(secondary_lines):
+                secondary_markers.extend([[] for _unused in range(len(secondary_lines) - len(secondary_markers))])
+            secondary_markers[source_index], secondary_markers[target_index] = (
+                secondary_markers[target_index],
+                secondary_markers[source_index],
+            )
+            item.settings.secondary_beacon_lines = secondary_lines
+            item.settings.secondary_beacon_markers = secondary_markers
+
+        self.beacon_selected_key = ("secondary", target_index)
+        self._refresh_beacon_editor()
+        direction_label = "up" if step < 0 else "down"
+        self.progress_summary.setText("Moved %s %s in the secondary beacon order." % (selected_definition.label, direction_label))
 
     def _clear_selected_beacons(self):
         selected_items = self._selected_items()
@@ -2222,6 +2840,11 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         for item in selected_items:
             item.settings.beacon_markers = []
             item.settings.beacon_line = None
+            item.settings.secondary_beacon_markers = []
+            item.settings.secondary_beacon_lines = []
+        self.beacon_selected_key = None
+        self.beacon_draw_mode = "replace_primary"
+        self._sync_beacon_draw_mode_buttons()
         self._refresh_beacon_editor()
         self.progress_summary.setText("Cleared saved beacons from %d selected file(s)." % len(selected_items))
 
@@ -2229,8 +2852,33 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         selected_items = self._selected_items()
         gps_pairs, skipped = self._gps_traces_for_items(selected_items)
         if not gps_pairs:
-            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], {})
+            self._render_beacon_preview(selected_items, gps_pairs, skipped, None, [], [], {}, {})
             return
+
+        current_mode = self._current_beacon_mode()
+        selected_definition = self._selected_beacon_definition()
+        if current_mode == "add_secondary":
+            if self._shared_beacon_line(selected_items) is None:
+                self.progress_summary.setText("Draw a shared primary start-finish beacon before adding secondary beacons.")
+                self._refresh_beacon_editor()
+                return
+            if self._shared_secondary_beacon_lines(selected_items) is None:
+                self.progress_summary.setText(
+                    "Selected files do not share the same secondary beacon set. Align them before adding another."
+                )
+                self._refresh_beacon_editor()
+                return
+        elif current_mode == "replace_selected":
+            if selected_definition is None:
+                self.progress_summary.setText("Select a saved beacon row first, then draw a replacement line.")
+                self._refresh_beacon_editor()
+                return
+            if selected_definition.key[0] == "secondary" and self._shared_secondary_beacon_lines(selected_items) is None:
+                self.progress_summary.setText(
+                    "Selected files do not share the same secondary beacon set. Align them before replacing one."
+                )
+                self._refresh_beacon_editor()
+                return
 
         self._push_undo_state()
         reference_latitude, reference_longitude = self._beacon_reference(gps_pairs)
@@ -2246,9 +2894,13 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             reference_latitude,
             reference_longitude,
         )
-        self._apply_beacon_line_to_selected(
-            (start_latitude, start_longitude, end_latitude, end_longitude)
-        )
+        geo_line = (start_latitude, start_longitude, end_latitude, end_longitude)
+        if current_mode == "add_secondary":
+            self._add_secondary_beacon_line_to_selected(geo_line)
+        elif current_mode == "replace_selected":
+            self._replace_selected_beacon_line_on_selected(geo_line)
+        else:
+            self._apply_primary_beacon_line_to_selected(geo_line)
 
     def _on_queue_selection_changed(self):
         selected_items = self._selected_items()
@@ -2564,6 +3216,14 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 beacon_time - start_time
                 for beacon_time in item.settings.beacon_markers
                 if start_time <= beacon_time <= end_time
+            ]
+            segment_settings.secondary_beacon_markers = [
+                [
+                    beacon_time - start_time
+                    for beacon_time in beacon_times
+                    if start_time <= beacon_time <= end_time
+                ]
+                for beacon_times in (getattr(item.settings, "secondary_beacon_markers", []) or [])
             ]
             output_stem = "%s_part%d" % ((item.output_stem or Path(item.path).stem), segment_number)
             display_base = Path(item.name).stem if "." in item.name else item.name

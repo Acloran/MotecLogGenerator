@@ -21,6 +21,7 @@ class MotecConverterBeaconTests(unittest.TestCase):
         settings = FileSettings()
         settings.segment_ranges = [(10.0, 30.0)]
         settings.beacon_markers = [5.0, 15.0, 25.0, 35.0]
+        settings.secondary_beacon_markers = [[12.0, 22.0, 32.0], [17.0, 27.0, 37.0]]
         args = build_args_for_settings(settings, "Auto")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -38,7 +39,13 @@ class MotecConverterBeaconTests(unittest.TestCase):
             ldx_text = Path(output_path).with_suffix(".ldx").read_text(encoding="utf-8")
             self.assertIn('Time="5000000.000000"', ldx_text)
             self.assertIn('Time="15000000.000000"', ldx_text)
+            self.assertIn('ClassName="SPLTBCN"', ldx_text)
+            self.assertIn('Time="2000000.000000"', ldx_text)
+            self.assertIn('Time="7000000.000000"', ldx_text)
+            self.assertIn('Time="12000000.000000"', ldx_text)
+            self.assertIn('Time="17000000.000000"', ldx_text)
             self.assertNotIn('Time="25000000.000000"', ldx_text)
+            self.assertNotIn('Time="27000000.000000"', ldx_text)
 
 
 if __name__ == "__main__":

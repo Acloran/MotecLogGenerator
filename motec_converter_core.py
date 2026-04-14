@@ -55,6 +55,8 @@ class FileSettings:
     segment_ranges: list[tuple[float, float]] = field(default_factory=list)
     beacon_markers: list[float] = field(default_factory=list)
     beacon_line: tuple[float, float, float, float] | None = None
+    secondary_beacon_markers: list[list[float]] = field(default_factory=list)
+    secondary_beacon_lines: list[tuple[float, float, float, float]] = field(default_factory=list)
 
     def copy(self):
         return copy.deepcopy(self)
@@ -287,6 +289,21 @@ def beacon_times_for_segment(settings, start_time, end_time):
     return normalize_beacon_times(relative_times)
 
 
+def secondary_beacon_times_for_segment(settings, start_time, end_time):
+    if settings is None:
+        return []
+
+    secondary_beacon_sets = getattr(settings, "secondary_beacon_markers", []) or []
+    relative_times = []
+    for beacon_set in secondary_beacon_sets:
+        relative_times.extend(
+            float(beacon_time) - float(start_time)
+            for beacon_time in beacon_set or []
+            if float(start_time) <= float(beacon_time) <= float(end_time)
+        )
+    return normalize_beacon_times(relative_times, minimum_gap_seconds=0.001)
+
+
 def process_log_file(
     log_path,
     log_type,
@@ -340,6 +357,7 @@ def process_log_file(
         write_motec_beacon_file(
             output_filename,
             beacon_times_for_segment(settings, start_time, end_time),
+            secondary_beacon_times_for_segment(settings, start_time, end_time),
         )
         written_files.append(output_filename)
 

@@ -10,6 +10,8 @@ EARTH_RADIUS_M = 6371000.0
 MINIMUM_BEACON_GAP_SECONDS = 5.0
 BEACON_SEGMENT_EXTENSION = 1.35
 MAX_DISPLAY_POINTS = 5000
+PRIMARY_BEACON_CLASS = "BCN"
+SECONDARY_BEACON_CLASS = "SPLTBCN"
 
 LATITUDE_EXACT_NAMES = {
     "latitude",
@@ -67,6 +69,13 @@ class LapPreviewRow:
     duration: float
 
 
+@dataclass
+class MotecBeaconMarker:
+    class_name: str
+    name: str
+    time: float
+
+
 def format_lap_time(seconds):
     total_milliseconds = int(round(float(seconds) * 1000.0))
     minutes, milliseconds = divmod(total_milliseconds, 60 * 1000)
@@ -83,6 +92,43 @@ def normalize_beacon_times(beacon_times, minimum_gap_seconds=MINIMUM_BEACON_GAP_
         normalized.append(raw_time)
         previous_time = raw_time
     return normalized
+
+
+def flatten_beacon_times(beacon_times):
+    flattened = []
+    for time_value in beacon_times or []:
+        if isinstance(time_value, (list, tuple)) and not isinstance(time_value, (str, bytes)):
+            flattened.extend(flatten_beacon_times(time_value))
+        else:
+            flattened.append(float(time_value))
+    return flattened
+
+
+def build_motec_beacon_markers(primary_beacon_times, secondary_beacon_times=None):
+    normalized_primary_times = normalize_beacon_times(flatten_beacon_times(primary_beacon_times), minimum_gap_seconds=0.001)
+    normalized_secondary_times = normalize_beacon_times(
+        flatten_beacon_times(secondary_beacon_times),
+        minimum_gap_seconds=0.001,
+    )
+
+    markers = [
+        MotecBeaconMarker(
+            class_name=PRIMARY_BEACON_CLASS,
+            name="Manual.%d" % index,
+            time=beacon_time,
+        )
+        for index, beacon_time in enumerate(normalized_primary_times, start=1)
+    ]
+    markers.extend(
+        MotecBeaconMarker(
+            class_name=SECONDARY_BEACON_CLASS,
+            name="Split.%d" % index,
+            time=beacon_time,
+        )
+        for index, beacon_time in enumerate(normalized_secondary_times, start=1)
+    )
+    markers.sort(key=lambda marker: (marker.time, 0 if marker.class_name == PRIMARY_BEACON_CLASS else 1))
+    return normalized_primary_times, normalized_secondary_times, markers
 
 
 def infer_gps_channel_pair(data_log):
@@ -386,11 +432,14 @@ def beacon_preview_rows(gps_traces, geo_line):
     return preview_rows, crossings_by_file
 
 
-def write_motec_beacon_file(ld_filename, beacon_times):
+def write_motec_beacon_file(ld_filename, beacon_times, secondary_beacon_times=None):
     ldx_filename = os.path.splitext(ld_filename)[0] + ".ldx"
-    normalized_times = normalize_beacon_times(beacon_times, minimum_gap_seconds=0.001)
+    normalized_primary_times, _normalized_secondary_times, markers = build_motec_beacon_markers(
+        beacon_times,
+        secondary_beacon_times,
+    )
 
-    if not normalized_times:
+    if not markers:
         if os.path.exists(ldx_filename):
             os.remove(ldx_filename)
         return None
@@ -401,23 +450,26 @@ def write_motec_beacon_file(ld_filename, beacon_times):
     marker_block = ET.SubElement(layer, "MarkerBlock")
     marker_group = ET.SubElement(marker_block, "MarkerGroup", Name="Beacons", Index="3")
 
-    for index, beacon_time in enumerate(normalized_times, start=1):
+    for marker in markers:
         ET.SubElement(
             marker_group,
             "Marker",
             Version="100",
-            ClassName="BCN",
-            Name="Manual.%d" % index,
+            ClassName=marker.class_name,
+            Name=marker.name,
             Flags="77",
-            Time="%.6f" % (float(beacon_time) * 1_000_000.0),
+            Time="%.6f" % (float(marker.time) * 1_000_000.0),
         )
 
     ET.SubElement(layer, "RangeBlock")
     details = ET.SubElement(layer, "Details")
-    ET.SubElement(details, "String", Id="Total Laps", Value=str(len(normalized_times) + 1))
+    ET.SubElement(details, "String", Id="Total Laps", Value=str(len(normalized_primary_times) + 1))
 
-    if len(normalized_times) >= 2:
-        lap_times = [end_time - start_time for start_time, end_time in zip(normalized_times[:-1], normalized_times[1:])]
+    if len(normalized_primary_times) >= 2:
+        lap_times = [
+            end_time - start_time
+            for start_time, end_time in zip(normalized_primary_times[:-1], normalized_primary_times[1:])
+        ]
         fastest_index, fastest_time = min(enumerate(lap_times, start=1), key=lambda item: item[1])
         ET.SubElement(details, "String", Id="Fastest Time", Value=format_lap_time(fastest_time))
         ET.SubElement(details, "String", Id="Fastest Lap", Value=str(fastest_index))

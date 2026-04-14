@@ -14,6 +14,7 @@ AIM support is implemented with [`libxrk`](https://github.com/m3rlin45/libxrk), 
 
 - Added a cleaner desktop GUI with clearer layout and better input flow.
 - Rebuilt the GUI around a dark, preview-first workflow with large plotting, trim/split controls, and batch metadata editing.
+- Added GPS beacon placement with a primary start-finish beacon plus optional secondary split beacons in the generated `.ldx` sidecar.
 - Added AIM `.xrk/.xrz` import support and conversion into MoTeC `.ld`.
 - Added drag-and-drop file intake and per-file progress/status inside the file list.
 - Made the file picker react to the selected input type so it filters for the right files automatically.
@@ -24,8 +25,8 @@ AIM support is implemented with [`libxrk`](https://github.com/m3rlin45/libxrk), 
 ## Requirements
 
 - Python 3.14 recommended
-- Runtime dependencies from [requirements.txt](/Users/acloran/Documents/GitHub/MotecLogGenerator/requirements.txt) for the legacy Tk app
-- Optional Qt dependencies from [requirements-pyside6.txt](/Users/acloran/Documents/GitHub/MotecLogGenerator/requirements-pyside6.txt) for the modern PySide6 app
+- Runtime dependencies from [requirements.txt](requirements.txt) for the legacy Tk app
+- Optional Qt dependencies from [requirements-pyside6.txt](requirements-pyside6.txt) for the modern PySide6 app
 
 Install runtime dependencies:
 
@@ -37,7 +38,7 @@ python -m pip install -r requirements.txt
 
 ## Running The App
 
-Launch the GUI:
+Launch the legacy Tk GUI:
 
 ```bash
 python motec_log_generator.py
@@ -54,12 +55,14 @@ The GUI lets you:
 
 ## PySide6 App
 
-A full PySide6 version of the app now lives in [motec_log_generator_qt.py](/Users/acloran/Documents/GitHub/MotecLogGenerator/motec_log_generator_qt.py). The convenience launcher [pyside6_prototype.py](/Users/acloran/Documents/GitHub/MotecLogGenerator/pyside6_prototype.py) now opens that same Qt app. It includes:
+A full PySide6 version of the app now lives in [motec_log_generator_qt.py](motec_log_generator_qt.py). The convenience launcher [pyside6_prototype.py](pyside6_prototype.py) opens that same Qt app. It includes:
 - A dark floating-card interface with rounded controls and soft shadows
 - A real file queue with drag-and-drop and automatic preview loading
 - A large speed-preview graph with drag-to-edit segment ranges
 - The split table workflow with `+`, `-`, auto split, reset, and `Make Files`
 - All MoTeC metadata fields in the editor panel
+- A GPS beacon editor with one primary start-finish beacon plus any number of secondary split beacons
+- Beacon list editing so you can select, replace, delete, or reorder secondary beacons while previewing laps
 - Live conversion through the existing backend into `.ld` files
 
 Install the optional Qt dependency:
@@ -152,7 +155,7 @@ If an AIM file contains session metadata, the converter will use it as a fallbac
 
 If your source channels are unitless or missing MoTeC-friendly metadata, you can supply a CSV chart with `channel_name`, `quantity_type`, and `unit` columns. Matching channel names are assigned that metadata before the `.ld` file is written. Unmatched channels keep their existing behavior.
 
-A starter template is included at [examples/channel_unit_chart_template.csv](/Users/acloran/Documents/GitHub/MotecLogGenerator/examples/channel_unit_chart_template.csv).
+A starter template is included at [examples/channel_unit_chart_template.csv](examples/channel_unit_chart_template.csv).
 
 CLI example:
 
@@ -162,9 +165,9 @@ python motec_log_generator.py /path/to/log.csv CSV --unit-chart /path/to/channel
 
 ## Building Desktop Artifacts
 
-Build dependencies live in [requirements-build.txt](/Users/acloran/Documents/GitHub/MotecLogGenerator/requirements-build.txt).
+Build dependencies live in [requirements-build.txt](requirements-build.txt).
 
-A dedicated build guide is also available in [BUILDING.md](/Users/acloran/Documents/GitHub/MotecLogGenerator/BUILDING.md).
+A dedicated build guide is also available in [BUILDING.md](BUILDING.md).
 
 Install them:
 
@@ -172,7 +175,7 @@ Install them:
 python -m pip install -r requirements-build.txt
 ```
 
-Build with the included PyInstaller spec file [motec_log_generator_qt.spec](/Users/acloran/Documents/GitHub/MotecLogGenerator/motec_log_generator_qt.spec):
+Build with the included PyInstaller spec file [motec_log_generator_qt.spec](motec_log_generator_qt.spec):
 
 ```bash
 pyinstaller --noconfirm --clean motec_log_generator_qt.spec
@@ -186,11 +189,20 @@ The Qt spec bundles the native `libxrk` pieces needed for AIM file support and u
 
 ## GitHub Actions Build
 
-The workflow [build-binaries.yml](/Users/acloran/Documents/GitHub/MotecLogGenerator/.github/workflows/build-binaries.yml) builds release artifacts on both platforms:
+The workflow [build-binaries.yml](.github/workflows/build-binaries.yml) builds release artifacts on both platforms:
 - Windows artifact: `MotecLogGeneratorQt-windows`
 - macOS artifact: `MotecLogGeneratorQt-macos`
 
-You can trigger it manually from the Actions tab with `workflow_dispatch`, or let it run on pushes and pull requests.
+You can trigger it manually from the GitHub `Actions` tab with `workflow_dispatch`, or let it run automatically on pushes to `master` or `main` and on pull requests.
+
+Manual run steps:
+1. Push your branch to GitHub.
+2. Open the repository on GitHub.
+3. Open `Actions`.
+4. Select `Build Desktop Artifacts`.
+5. Click `Run workflow`.
+6. Choose the branch and start the run.
+7. Download the finished artifacts from the workflow summary page.
 
 ## macOS Deployment Notes
 
@@ -206,7 +218,7 @@ The generated `.exe` is intended as a standalone deliverable. If Windows SmartSc
 
 ## Examples
 
-Sample input files live in [examples](/Users/acloran/Documents/GitHub/MotecLogGenerator/examples).
+Sample input files live in [examples](examples).
 
 ## Disclaimer
 
