@@ -79,6 +79,17 @@ class DataLogParsingTests(unittest.TestCase):
 
         self.assertEqual("Vehicle Speed", data_log.infer_speed_channel())
 
+    def test_split_channel_detection_prefers_drive_state_then_rpm(self):
+        data_log = DataLog()
+        data_log.add_channel("Vehicle Speed", "kph", float, 1)
+        data_log.channels["Vehicle Speed"].messages = [Message(0.0, 0.0), Message(1.0, 38.0)]
+        data_log.add_channel("Engine RPM", "rpm", float, 0)
+        data_log.channels["Engine RPM"].messages = [Message(0.0, 0.0), Message(1.0, 2400.0)]
+        data_log.add_channel("Drive State", "state", float, 0)
+        data_log.channels["Drive State"].messages = [Message(0.0, 0.0), Message(1.0, 1.0)]
+
+        self.assertEqual("Drive State", data_log.infer_split_channel())
+
     def test_extract_segment_rebases_time(self):
         data_log = DataLog()
         data_log.add_channel("Speed", "kph", float, 1, quantity_type="speed")

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from data_log import DataLog, Message
-from motec_converter_core import FileSettings, build_args_for_settings, process_log_file
+from motec_converter_core import FileSettings, build_args_for_settings, detect_split_ranges, process_log_file
 
 
 class MotecConverterBeaconTests(unittest.TestCase):
@@ -46,6 +46,54 @@ class MotecConverterBeaconTests(unittest.TestCase):
             self.assertIn('Time="17000000.000000"', ldx_text)
             self.assertNotIn('Time="25000000.000000"', ldx_text)
             self.assertNotIn('Time="27000000.000000"', ldx_text)
+
+    def test_detect_split_ranges_supports_drive_state_channel(self):
+        data_log = DataLog("Drive State Session")
+        data_log.add_channel("Drive State", "state", float, 0)
+        data_log.channels["Drive State"].messages = [
+            Message(0.0, 0.0),
+            Message(10.0, 1.0),
+            Message(20.0, 1.0),
+            Message(30.0, 1.0),
+            Message(40.0, 0.0),
+            Message(55.0, 0.0),
+            Message(60.0, 1.0),
+            Message(70.0, 1.0),
+            Message(80.0, 0.0),
+            Message(95.0, 0.0),
+            Message(100.0, 1.0),
+            Message(110.0, 1.0),
+            Message(120.0, 0.0),
+        ]
+
+        self.assertEqual(
+            [(10.0, 30.0), (60.0, 70.0), (100.0, 110.0)],
+            detect_split_ranges(data_log.channels["Drive State"]),
+        )
+
+    def test_detect_split_ranges_supports_rpm_channel(self):
+        data_log = DataLog("RPM Session")
+        data_log.add_channel("Engine RPM", "rpm", float, 0)
+        data_log.channels["Engine RPM"].messages = [
+            Message(0.0, 0.0),
+            Message(10.0, 2600.0),
+            Message(20.0, 2800.0),
+            Message(30.0, 2500.0),
+            Message(40.0, 700.0),
+            Message(55.0, 650.0),
+            Message(60.0, 3000.0),
+            Message(70.0, 3200.0),
+            Message(80.0, 650.0),
+            Message(95.0, 600.0),
+            Message(100.0, 3400.0),
+            Message(110.0, 3600.0),
+            Message(120.0, 650.0),
+        ]
+
+        self.assertEqual(
+            [(10.0, 30.0), (60.0, 70.0), (100.0, 110.0)],
+            detect_split_ranges(data_log.channels["Engine RPM"]),
+        )
 
 
 if __name__ == "__main__":

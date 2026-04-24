@@ -3,6 +3,7 @@ import csv
 import math
 import os
 import re
+from bisect import bisect_left, bisect_right
 
 try:
     import cantools
@@ -47,6 +48,31 @@ WHEEL_SPEED_HINTS = {
     "speed rr",
 }
 WHEEL_TOKENS = {"fl", "fr", "rl", "rr", "lf", "rf", "lr"}
+RPM_EXACT_NAMES = {
+    "rpm",
+    "engine rpm",
+    "eng rpm",
+    "motor rpm",
+}
+STATE_EXACT_NAMES = {
+    "drive state",
+    "vehicle state",
+    "engine state",
+    "run state",
+    "ready to drive",
+    "ready state",
+}
+STATE_NAME_HINTS = (
+    "drive state",
+    "vehicle state",
+    "engine state",
+    "run state",
+    "ready state",
+    "ready to drive",
+    "powertrain state",
+    "session state",
+)
+BOOLEANISH_UNITS = {"bool", "boolean", "state", "status"}
 
 
 def normalize_label(text):
@@ -128,10 +154,15 @@ class DataLog(object):
 
         time_offset = actual_start if rebase_time else 0.0
         for channel_name, channel in self.channels.items():
+            if not channel.messages:
+                continue
+            start_index = bisect_left(channel.messages, actual_start, key=lambda message: message.timestamp)
+            end_index = bisect_right(channel.messages, actual_end, key=lambda message: message.timestamp)
+            if end_index <= start_index:
+                continue
             filtered_messages = [
                 Message(message.timestamp - time_offset, message.value)
-                for message in channel.messages
-                if actual_start <= message.timestamp <= actual_end
+                for message in channel.messages[start_index:end_index]
             ]
             if filtered_messages:
                 extracted.channels[channel_name] = Channel(
@@ -197,6 +228,63 @@ class DataLog(object):
             if channel.messages:
                 return channel_name
         return None
+
+    def infer_split_channel(self):
+        """Returns the most reliable default channel for automatic segment detection."""
+        best_channel = None
+        best_score = -10**9
+
+        for channel_name, channel in self.channels.items():
+            if not channel.messages:
+                continue
+
+            normalized_name = normalize_label(channel_name)
+            normalized_units = normalize_label(channel.units)
+            score = 0
+
+            if normalized_name in STATE_EXACT_NAMES:
+                score += 900
+            if any(hint in normalized_name for hint in STATE_NAME_HINTS):
+                score += 520
+            if normalized_units in BOOLEANISH_UNITS:
+                score += 120
+
+            if normalized_name in RPM_EXACT_NAMES:
+                score += 430
+            if "rpm" in normalized_name or normalized_units == "rpm":
+                score += 320
+            if "engine speed" in normalized_name or "motor speed" in normalized_name:
+                score += 240
+
+            if normalized_name in SPEED_EXACT_NAMES:
+                score += 160
+            if "speed" in normalized_name:
+                score += 110
+
+            if any(hint == normalized_name for hint in WHEEL_SPEED_HINTS):
+                score -= 220
+            if any(token in normalized_name.split() for token in WHEEL_TOKENS) and "wheel" in normalized_name:
+                score -= 180
+
+            sample_values = [message.value for message in channel.messages[: min(400, len(channel.messages))]]
+            if sample_values:
+                unique_values = {round(float(value), 3) for value in sample_values}
+                if len(unique_values) <= 8:
+                    score += 70
+                value_span = max(sample_values) - min(sample_values)
+                if value_span > 0:
+                    score += 18
+
+            if len(channel.messages) > 50:
+                score += 10
+
+            if score > best_score:
+                best_score = score
+                best_channel = channel_name
+
+        if best_channel:
+            return best_channel
+        return self.infer_speed_channel()
 
     def resample(self, frequency=None):
         """Resamples all channels such that all messages occur at a fixed frequency.
@@ -529,22 +617,24 @@ class Channel(object):
 
         num_msgs = max(1, math.floor(frequency * (end_time - start_time)))
         dt_step = 1.0 / frequency
+        half_step = 0.5 * dt_step
 
         value = 0
         t = start_time
         current_msgs_index = 0
-        new_msgs = []
-        for _index in range(num_msgs):
-            while current_msgs_index < len(self.messages):
-                msg_stamp = self.messages[current_msgs_index].timestamp
+        source_messages = self.messages
+        new_msgs = [None] * num_msgs
+        for index in range(num_msgs):
+            while current_msgs_index < len(source_messages):
+                msg_stamp = source_messages[current_msgs_index].timestamp
 
-                if msg_stamp < t + 0.5 * dt_step:
-                    value = self.messages[current_msgs_index].value
+                if msg_stamp < t + half_step:
+                    value = source_messages[current_msgs_index].value
                     current_msgs_index += 1
                 else:
                     break
 
-            new_msgs.append(Message(t, value))
+            new_msgs[index] = Message(t, value)
             t += dt_step
 
         self.messages = new_msgs

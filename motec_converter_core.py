@@ -3,6 +3,7 @@
 import argparse
 import copy
 import datetime
+import functools
 import math
 import os
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ except ImportError:
 from data_log import DataLog, normalize_label
 from motec_beacons import normalize_beacon_times, write_motec_beacon_file
 from motec_log import MotecLog
-from unit_chart import apply_channel_unit_chart
+from unit_chart import apply_channel_unit_chart, load_channel_unit_chart
 
 
 AUTO_DETECT = "Auto-Detect"
@@ -153,6 +154,17 @@ def load_can_database(dbc_path):
     if not os.path.isfile(dbc_path):
         raise FileNotFoundError("DBC file %s does not exist" % dbc_path)
     return cantools.database.load_file(dbc_path)
+
+
+@functools.lru_cache(maxsize=8)
+def load_can_database_cached(dbc_path):
+    normalized_path = os.path.abspath(os.path.expanduser(str(dbc_path or "").strip()))
+    return load_can_database(normalized_path)
+
+
+@functools.lru_cache(maxsize=8)
+def load_channel_unit_chart_cached(chart_path):
+    return load_channel_unit_chart(str(chart_path or "").strip())
 
 
 def parse_aim_datetime(metadata):
@@ -316,14 +328,15 @@ def process_log_file(
     output_stem=None,
     channel_unit_chart=None,
 ):
-    data_log = source_data_log.copy() if source_data_log is not None else load_data_log(
+    data_log = source_data_log if source_data_log is not None else load_data_log(
         log_path,
         log_type,
         can_db,
         status_callback,
         channel_unit_chart=channel_unit_chart,
     )
-    if source_data_log is not None:
+    if source_data_log is not None and channel_unit_chart:
+        data_log = source_data_log.copy()
         apply_channel_unit_chart(data_log, channel_unit_chart)
 
     segments = normalized_segments(data_log, settings)
@@ -398,13 +411,36 @@ def preview_series_for_channel(channel, max_points=3500):
     return times, values
 
 
+def split_mode_for_channel(channel):
+    if not channel:
+        return "generic"
+
+    normalized_name = normalize_label(channel.name)
+    normalized_units = normalize_label(channel.units)
+    if any(
+        hint in normalized_name
+        for hint in ("drive state", "vehicle state", "engine state", "run state", "ready state", "ready to drive")
+    ) or normalized_units in {"bool", "boolean", "state", "status"}:
+        return "state"
+    if "rpm" in normalized_name or normalized_units == "rpm" or "engine speed" in normalized_name:
+        return "rpm"
+    if "speed" in normalized_name or normalized_units in {"km h", "kmh", "kph", "mph", "m s", "mps"}:
+        return "speed"
+    return "generic"
+
+
 def motion_threshold_for_channel(channel):
     if not channel or not channel.messages:
         return 0.0
 
+    mode = split_mode_for_channel(channel)
     peak_value = max(abs(message.value) for message in channel.messages)
     unit = normalize_label(channel.units)
 
+    if mode == "state":
+        return 0.5
+    if mode == "rpm":
+        return max(1200.0, peak_value * 0.08)
     if unit in {"km h", "kmh", "kph"}:
         base = 5.0
     elif unit == "mph":
@@ -417,17 +453,29 @@ def motion_threshold_for_channel(channel):
     return max(base, peak_value * 0.03)
 
 
+def value_is_active(value, threshold, mode):
+    magnitude = abs(float(value))
+    if mode == "state":
+        return magnitude > threshold
+    return magnitude >= threshold
+
+
 def detect_active_range(channel):
     if not channel or not channel.messages:
         return None, None
 
     threshold = motion_threshold_for_channel(channel)
-    active_messages = [
-        message for message in channel.messages if abs(message.value) >= threshold
-    ]
-    if not active_messages:
+    mode = split_mode_for_channel(channel)
+    first_active = None
+    last_active = None
+    for message in channel.messages:
+        if value_is_active(message.value, threshold, mode):
+            if first_active is None:
+                first_active = message.timestamp
+            last_active = message.timestamp
+    if first_active is None or last_active is None:
         return channel.start(), channel.end()
-    return active_messages[0].timestamp, active_messages[-1].timestamp
+    return first_active, last_active
 
 
 def detect_split_ranges(channel, minimum_gap=12.0, minimum_segment=8.0):
@@ -439,21 +487,20 @@ def detect_split_ranges(channel, minimum_gap=12.0, minimum_segment=8.0):
         return []
 
     threshold = motion_threshold_for_channel(channel)
-    relevant_messages = [
-        message
-        for message in channel.messages
-        if active_start <= message.timestamp <= active_end
-    ]
-
-    if not relevant_messages:
-        return []
+    mode = split_mode_for_channel(channel)
 
     segments = []
     segment_start = active_start
     gap_start = None
     previous_message = None
-    for message in relevant_messages:
-        stationary = abs(message.value) < threshold
+    saw_relevant_message = False
+    for message in channel.messages:
+        if message.timestamp < active_start:
+            continue
+        if message.timestamp > active_end:
+            break
+        saw_relevant_message = True
+        stationary = not value_is_active(message.value, threshold, mode)
         if stationary and gap_start is None:
             gap_start = previous_message.timestamp if previous_message is not None else message.timestamp
         elif not stationary and gap_start is not None and previous_message is not None:
@@ -463,6 +510,9 @@ def detect_split_ranges(channel, minimum_gap=12.0, minimum_segment=8.0):
                 segment_start = message.timestamp
             gap_start = None
         previous_message = message
+
+    if not saw_relevant_message:
+        return []
 
     if gap_start is not None and previous_message is not None:
         gap_end = previous_message.timestamp

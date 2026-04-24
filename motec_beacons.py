@@ -307,30 +307,15 @@ def project_trace(trace, reference_latitude, reference_longitude):
     return x_values, y_values
 
 
-def project_geo_line(geo_line, reference_latitude, reference_longitude):
-    start_latitude, start_longitude, end_latitude, end_longitude = geo_line
-    start_x, start_y = lat_lon_to_xy(start_latitude, start_longitude, reference_latitude, reference_longitude)
-    end_x, end_y = lat_lon_to_xy(end_latitude, end_longitude, reference_latitude, reference_longitude)
-    return start_x, start_y, end_x, end_y
-
-
-def downsample_points(x_values, y_values, max_points=MAX_DISPLAY_POINTS):
-    if len(x_values) <= max_points:
-        return list(x_values), list(y_values)
-
-    step = max(1, math.ceil(len(x_values) / max_points))
-    sampled_x = list(x_values[::step])
-    sampled_y = list(y_values[::step])
-    if sampled_x[-1] != x_values[-1] or sampled_y[-1] != y_values[-1]:
-        sampled_x.append(x_values[-1])
-        sampled_y.append(y_values[-1])
-    return sampled_x, sampled_y
-
-
-def detect_beacon_crossings(trace, geo_line, minimum_gap_seconds=MINIMUM_BEACON_GAP_SECONDS):
-    reference_latitude = (trace.latitudes[0] + geo_line[0] + geo_line[2]) / 3.0
-    reference_longitude = (trace.longitudes[0] + geo_line[1] + geo_line[3]) / 3.0
-    x_values, y_values = project_trace(trace, reference_latitude, reference_longitude)
+def detect_projected_beacon_crossings(
+    trace,
+    x_values,
+    y_values,
+    geo_line,
+    reference_latitude,
+    reference_longitude,
+    minimum_gap_seconds=MINIMUM_BEACON_GAP_SECONDS,
+):
     line_start_x, line_start_y, line_end_x, line_end_y = project_geo_line(
         geo_line,
         reference_latitude,
@@ -347,14 +332,9 @@ def detect_beacon_crossings(trace, geo_line, minimum_gap_seconds=MINIMUM_BEACON_
     crossings = []
     previous_time = None
     for index in range(len(trace.times) - 1):
-        path_start_x = x_values[index]
-        path_start_y = y_values[index]
-        path_end_x = x_values[index + 1]
-        path_end_y = y_values[index + 1]
-
         intersection = segment_intersection(
-            (path_start_x, path_start_y),
-            (path_end_x, path_end_y),
+            (x_values[index], y_values[index]),
+            (x_values[index + 1], y_values[index + 1]),
             (line_start_x, line_start_y),
             (line_end_x, line_end_y),
         )
@@ -384,6 +364,41 @@ def detect_beacon_crossings(trace, geo_line, minimum_gap_seconds=MINIMUM_BEACON_
         previous_time = crossing_time
 
     return crossings
+
+
+def project_geo_line(geo_line, reference_latitude, reference_longitude):
+    start_latitude, start_longitude, end_latitude, end_longitude = geo_line
+    start_x, start_y = lat_lon_to_xy(start_latitude, start_longitude, reference_latitude, reference_longitude)
+    end_x, end_y = lat_lon_to_xy(end_latitude, end_longitude, reference_latitude, reference_longitude)
+    return start_x, start_y, end_x, end_y
+
+
+def downsample_points(x_values, y_values, max_points=MAX_DISPLAY_POINTS):
+    if len(x_values) <= max_points:
+        return list(x_values), list(y_values)
+
+    step = max(1, math.ceil(len(x_values) / max_points))
+    sampled_x = list(x_values[::step])
+    sampled_y = list(y_values[::step])
+    if sampled_x[-1] != x_values[-1] or sampled_y[-1] != y_values[-1]:
+        sampled_x.append(x_values[-1])
+        sampled_y.append(y_values[-1])
+    return sampled_x, sampled_y
+
+
+def detect_beacon_crossings(trace, geo_line, minimum_gap_seconds=MINIMUM_BEACON_GAP_SECONDS):
+    reference_latitude = (trace.latitudes[0] + geo_line[0] + geo_line[2]) / 3.0
+    reference_longitude = (trace.longitudes[0] + geo_line[1] + geo_line[3]) / 3.0
+    x_values, y_values = project_trace(trace, reference_latitude, reference_longitude)
+    return detect_projected_beacon_crossings(
+        trace,
+        x_values,
+        y_values,
+        geo_line,
+        reference_latitude,
+        reference_longitude,
+        minimum_gap_seconds=minimum_gap_seconds,
+    )
 
 
 def extend_line_segment(start_x, start_y, end_x, end_y, scale):

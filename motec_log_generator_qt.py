@@ -6,6 +6,8 @@ import copy
 import math
 import os
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from motec_beacons import (
     beacon_preview_rows,
     build_gps_trace,
     detect_beacon_crossings,
+    detect_projected_beacon_crossings,
     downsample_points,
     format_lap_time,
     lat_lon_to_xy,
@@ -39,14 +42,15 @@ from motec_converter_core import (
     flatten_input_paths,
     format_bytes,
     format_seconds,
-    load_can_database,
+    load_can_database_cached,
+    load_channel_unit_chart_cached,
     load_data_log,
     normalize_segment_ranges,
     preview_series_for_channel,
     process_log_file,
     resolve_frequency,
 )
-from unit_chart import load_channel_unit_chart
+from track_cuts import build_track_cut_config, load_track_cut_config, save_track_cut_config
 
 
 APP_BG = "#0b0f14"
@@ -75,6 +79,9 @@ UNDO_PREVIEW_LIMIT_BYTES = 1024 * 1024 * 1024
 SEGMENT_COLORS = ("#2f7cff", "#5aa6ff", "#45c3ff", "#40b36f", "#9d7dff")
 
 TEXT_EDIT_FIELDS = {"vehicle_comment", "long_comment"}
+TRACK_CUT_FILE_FILTER = "Track Cut Files (*.json);;All Files (*.*)"
+WORLD_IMAGERY_TILE_URL = "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+WORLD_IMAGERY_ATTRIBUTION = "Imagery: Esri World Imagery"
 
 
 def resource_path(*parts):
@@ -158,6 +165,10 @@ class WorkerSignals(QtCore.QObject):
     convert_fatal_error = QtCore.Signal(str)
 
 
+class TileSignals(QtCore.QObject):
+    tile_loaded = QtCore.Signal(int, int, int, bytes, str, int)
+
+
 class PreviewLoadTask(QtCore.QRunnable):
     def __init__(self, item_id, preview_token, path, detected_type, dbc_path, unit_chart_path):
         super().__init__()
@@ -173,9 +184,9 @@ class PreviewLoadTask(QtCore.QRunnable):
     def run(self):
         try:
             can_db = None
-            channel_unit_chart = load_channel_unit_chart(self.unit_chart_path)
+            channel_unit_chart = load_channel_unit_chart_cached(self.unit_chart_path)
             if self.detected_type == "CAN":
-                can_db = load_can_database(self.dbc_path)
+                can_db = load_can_database_cached(self.dbc_path)
             preview_log = load_data_log(
                 self.path,
                 self.detected_type,
@@ -204,9 +215,9 @@ class ConvertQueueTask(QtCore.QRunnable):
     def run(self):
         can_db = None
         try:
-            channel_unit_chart = load_channel_unit_chart(self.unit_chart_path)
+            channel_unit_chart = load_channel_unit_chart_cached(self.unit_chart_path)
             if any(item.detected_type == "CAN" for item in self.items):
-                can_db = load_can_database(self.dbc_path)
+                can_db = load_can_database_cached(self.dbc_path)
         except Exception as exc:
             self.signals.convert_fatal_error.emit(str(exc))
             return
@@ -215,7 +226,7 @@ class ConvertQueueTask(QtCore.QRunnable):
         for index, item in enumerate(self.items, start=1):
             try:
                 args = build_args_for_settings(item.settings, self.frequency_text)
-                source_log = item.preview_log.copy() if item.preview_log is not None else None
+                source_log = item.preview_log
                 output_path = build_output_path(item.path, self.output_dir, item.output_stem)
                 written_files = process_log_file(
                     item.path,
@@ -241,6 +252,55 @@ class ConvertQueueTask(QtCore.QRunnable):
         self.signals.convert_finished.emit()
 
 
+class TileFetchTask(QtCore.QRunnable):
+    def __init__(self, zoom, tile_x, tile_y, url, generation):
+        super().__init__()
+        self.zoom = int(zoom)
+        self.tile_x = int(tile_x)
+        self.tile_y = int(tile_y)
+        self.url = str(url)
+        self.generation = int(generation)
+        self.signals = TileSignals()
+        self.setAutoDelete(True)
+
+    def run(self):
+        try:
+            request = urllib.request.Request(
+                self.url,
+                headers={"User-Agent": "MotecLogGeneratorQt/1.0"},
+            )
+            with urllib.request.urlopen(request, timeout=8.0) as response:
+                payload = response.read()
+            self.signals.tile_loaded.emit(self.zoom, self.tile_x, self.tile_y, payload, "", self.generation)
+        except Exception as exc:
+            self.signals.tile_loaded.emit(self.zoom, self.tile_x, self.tile_y, b"", str(exc), self.generation)
+
+
+def clamp_latitude(latitude):
+    return max(-85.05112878, min(85.05112878, float(latitude)))
+
+
+def lon_lat_to_tile_xy(longitude, latitude, zoom):
+    zoom_scale = float(1 << int(zoom))
+    latitude = clamp_latitude(latitude)
+    latitude_radians = math.radians(latitude)
+    tile_x = (float(longitude) + 180.0) / 360.0 * zoom_scale
+    tile_y = (
+        1.0
+        - math.log(math.tan(latitude_radians) + (1.0 / max(1e-9, math.cos(latitude_radians)))) / math.pi
+    ) * 0.5 * zoom_scale
+    return tile_x, tile_y
+
+
+def tile_xy_to_lon_lat(tile_x, tile_y, zoom):
+    zoom_scale = float(1 << int(zoom))
+    longitude = (float(tile_x) / zoom_scale) * 360.0 - 180.0
+    mercator_y = math.pi * (1.0 - (2.0 * float(tile_y) / zoom_scale))
+    latitude = math.degrees(math.atan(math.sinh(mercator_y)))
+    return longitude, latitude
+
+
+
 def soft_shadow(widget, blur=44, y_offset=14):
     effect = QtWidgets.QGraphicsDropShadowEffect(widget)
     effect.setBlurRadius(blur)
@@ -256,8 +316,8 @@ class FloatingCard(QtWidgets.QFrame):
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         soft_shadow(self)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
         self.body_layout = layout
 
         if title:
@@ -282,6 +342,8 @@ class InfoChip(QtWidgets.QLabel):
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
         self.setObjectName("InfoChip")
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.setMinimumWidth(96)
 
 
 class FileQueueWidget(QtWidgets.QTreeWidget):
@@ -357,6 +419,7 @@ class SegmentTableWidget(QtWidgets.QTableWidget):
         )
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().setMinimumSectionSize(46)
         self.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
@@ -376,12 +439,13 @@ class LapPreviewTableWidget(QtWidgets.QTableWidget):
     def __init__(self, parent=None):
         super().__init__(0, 5, parent)
         self.setObjectName("SegmentTable")
-        self.setHorizontalHeaderLabels(["File", "Lap", "Start", "End", "Length"])
+        self.setHorizontalHeaderLabels(["File", "Lap", "Start", "End", "Len"])
         self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().setMinimumSectionSize(46)
         self.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
@@ -398,12 +462,13 @@ class BeaconDefinitionTableWidget(QtWidgets.QTableWidget):
     def __init__(self, parent=None):
         super().__init__(0, 5, parent)
         self.setObjectName("SegmentTable")
-        self.setHorizontalHeaderLabels(["Beacon", "Role", "Files", "Crossings", "Notes"])
+        self.setHorizontalHeaderLabels(["Beacon", "Role", "Files", "Hits", "Notes"])
         self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.verticalHeader().setVisible(False)
         self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().setMinimumSectionSize(44)
         self.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
@@ -426,7 +491,7 @@ class BeaconMapWidget(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(500)
+        self.setMinimumHeight(420)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.title = "GPS Beacon Map"
         self.subtitle = "Select one or more files with GPS to begin."
@@ -437,6 +502,14 @@ class BeaconMapWidget(QtWidgets.QWidget):
         self._drag_end = None
         self._data_bounds = None
         self.pending_line_color = APP_WARNING
+        self.satellite_enabled = False
+        self.satellite_bounds = None
+        self.reference_latitude = None
+        self.reference_longitude = None
+        self.tile_cache = {}
+        self.tile_errors = {}
+        self.tile_requests_in_flight = set()
+        self.tile_generation = 0
 
     def clear_map(self, placeholder, subtitle=""):
         self.map_traces = []
@@ -446,9 +519,23 @@ class BeaconMapWidget(QtWidgets.QWidget):
         self._data_bounds = None
         self.placeholder = placeholder
         self.subtitle = subtitle
+        self.satellite_bounds = None
         self.update()
 
-    def set_map(self, map_traces, *, title, subtitle, placeholder="", overlay_lines=None, pending_line_color=APP_WARNING):
+    def set_map(
+        self,
+        map_traces,
+        *,
+        title,
+        subtitle,
+        placeholder="",
+        overlay_lines=None,
+        pending_line_color=APP_WARNING,
+        satellite_enabled=False,
+        satellite_bounds=None,
+        reference_latitude=None,
+        reference_longitude=None,
+    ):
         self.map_traces = list(map_traces)
         self.title = title
         self.subtitle = subtitle
@@ -457,7 +544,12 @@ class BeaconMapWidget(QtWidgets.QWidget):
         self._drag_start = None
         self._drag_end = None
         self.pending_line_color = pending_line_color
+        self.satellite_enabled = bool(satellite_enabled)
+        self.satellite_bounds = satellite_bounds
+        self.reference_latitude = reference_latitude
+        self.reference_longitude = reference_longitude
         self._data_bounds = self._compute_bounds()
+        self._queue_visible_tiles()
         self.update()
 
     def _outer_rect(self):
@@ -558,6 +650,130 @@ class BeaconMapWidget(QtWidgets.QWidget):
         y_value = min_y + ((max_y - min_y) * y_ratio)
         return x_value, y_value
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._queue_visible_tiles()
+
+    def _satellite_tiles_for_bounds(self):
+        if (
+            not self.satellite_enabled
+            or self.satellite_bounds is None
+            or self.reference_latitude is None
+            or self.reference_longitude is None
+        ):
+            return None, []
+
+        min_latitude, max_latitude, min_longitude, max_longitude = self.satellite_bounds
+        inner = self._inner_rect()
+        if inner.width() <= 0 or inner.height() <= 0:
+            return None, []
+
+        latitude_span = max(1e-6, max_latitude - min_latitude)
+        longitude_span = max(1e-6, max_longitude - min_longitude)
+        mercator_top = lon_lat_to_tile_xy(0.0, max_latitude, 0)[1]
+        mercator_bottom = lon_lat_to_tile_xy(0.0, min_latitude, 0)[1]
+        mercator_span = max(1e-9, abs(mercator_bottom - mercator_top))
+        horizontal_zoom = math.log2((360.0 * max(1.0, inner.width() / 256.0)) / longitude_span)
+        vertical_zoom = math.log2(max(1.0, inner.height() / 256.0) / mercator_span)
+        zoom = max(14, min(20, int(math.floor(min(horizontal_zoom, vertical_zoom)))))
+
+        min_tile_x, max_tile_y = lon_lat_to_tile_xy(min_longitude, min_latitude, zoom)
+        max_tile_x, min_tile_y = lon_lat_to_tile_xy(max_longitude, max_latitude, zoom)
+        start_x = max(0, int(math.floor(min(min_tile_x, max_tile_x))))
+        end_x = min((1 << zoom) - 1, int(math.floor(max(min_tile_x, max_tile_x))))
+        start_y = max(0, int(math.floor(min(min_tile_y, max_tile_y))))
+        end_y = min((1 << zoom) - 1, int(math.floor(max(min_tile_y, max_tile_y))))
+
+        tile_keys = [
+            (zoom, tile_x, tile_y)
+            for tile_x in range(start_x, end_x + 1)
+            for tile_y in range(start_y, end_y + 1)
+        ]
+        while len(tile_keys) > 24 and zoom > 12:
+            zoom -= 1
+            min_tile_x, max_tile_y = lon_lat_to_tile_xy(min_longitude, min_latitude, zoom)
+            max_tile_x, min_tile_y = lon_lat_to_tile_xy(max_longitude, max_latitude, zoom)
+            start_x = max(0, int(math.floor(min(min_tile_x, max_tile_x))))
+            end_x = min((1 << zoom) - 1, int(math.floor(max(min_tile_x, max_tile_x))))
+            start_y = max(0, int(math.floor(min(min_tile_y, max_tile_y))))
+            end_y = min((1 << zoom) - 1, int(math.floor(max(min_tile_y, max_tile_y))))
+            tile_keys = [
+                (zoom, tile_x, tile_y)
+                for tile_x in range(start_x, end_x + 1)
+                for tile_y in range(start_y, end_y + 1)
+            ]
+        return zoom, tile_keys
+
+    def _queue_visible_tiles(self):
+        _zoom, tile_keys = self._satellite_tiles_for_bounds()
+        if not tile_keys:
+            return
+        self.tile_generation += 1
+        generation = self.tile_generation
+        for zoom, tile_x, tile_y in tile_keys:
+            cache_key = (zoom, tile_x, tile_y)
+            if cache_key in self.tile_cache or cache_key in self.tile_requests_in_flight:
+                continue
+            self.tile_requests_in_flight.add(cache_key)
+            tile_url = WORLD_IMAGERY_TILE_URL.format(z=zoom, x=tile_x, y=tile_y)
+            task = TileFetchTask(zoom, tile_x, tile_y, tile_url, generation)
+            task.signals.tile_loaded.connect(self._on_tile_loaded)
+            QtCore.QThreadPool.globalInstance().start(task)
+
+    @QtCore.Slot(int, int, int, bytes, str, int)
+    def _on_tile_loaded(self, zoom, tile_x, tile_y, payload, error_message, _generation):
+        cache_key = (zoom, tile_x, tile_y)
+        self.tile_requests_in_flight.discard(cache_key)
+        if error_message:
+            self.tile_errors[cache_key] = error_message
+            return
+        image = QtGui.QImage.fromData(payload)
+        if image.isNull():
+            self.tile_errors[cache_key] = "Received an invalid tile image."
+            return
+        self.tile_cache[cache_key] = image
+        self.tile_errors.pop(cache_key, None)
+        self.update()
+
+    def _draw_satellite_background(self, painter):
+        if (
+            not self.satellite_enabled
+            or not self.tile_cache
+            or self.reference_latitude is None
+            or self.reference_longitude is None
+        ):
+            return
+
+        _zoom, tile_keys = self._satellite_tiles_for_bounds()
+        if not tile_keys:
+            return
+
+        painter.save()
+        painter.setOpacity(0.88)
+        for zoom, tile_x, tile_y in tile_keys:
+            image = self.tile_cache.get((zoom, tile_x, tile_y))
+            if image is None:
+                continue
+            west_longitude, north_latitude = tile_xy_to_lon_lat(tile_x, tile_y, zoom)
+            east_longitude, south_latitude = tile_xy_to_lon_lat(tile_x + 1, tile_y + 1, zoom)
+            top_left_x, top_left_y = lat_lon_to_xy(
+                north_latitude,
+                west_longitude,
+                self.reference_latitude,
+                self.reference_longitude,
+            )
+            bottom_right_x, bottom_right_y = lat_lon_to_xy(
+                south_latitude,
+                east_longitude,
+                self.reference_latitude,
+                self.reference_longitude,
+            )
+            top_left = self._world_to_screen(top_left_x, top_left_y)
+            bottom_right = self._world_to_screen(bottom_right_x, bottom_right_y)
+            target_rect = QtCore.QRectF(top_left, bottom_right).normalized()
+            painter.drawImage(target_rect, image)
+        painter.restore()
+
     def paintEvent(self, _event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -566,7 +782,7 @@ class BeaconMapWidget(QtWidgets.QWidget):
         outer = self._outer_rect()
         painter.setPen(QtGui.QPen(QtGui.QColor(APP_BORDER), 1))
         painter.setBrush(QtGui.QColor(APP_PLOT_BG))
-        painter.drawRoundedRect(outer, 28, 28)
+        painter.drawRoundedRect(outer, 12, 12)
 
         title_rect = QtCore.QRectF(outer.left() + 22, outer.top() + 18, outer.width() - 44, 26)
         painter.setPen(QtGui.QColor(APP_TEXT))
@@ -587,7 +803,7 @@ class BeaconMapWidget(QtWidgets.QWidget):
         plot_rect = self._plot_rect()
         painter.setPen(QtGui.QPen(QtGui.QColor(APP_BORDER_SOFT), 1))
         painter.setBrush(QtGui.QColor(APP_CARD_ALT))
-        painter.drawRoundedRect(plot_rect, 24, 24)
+        painter.drawRoundedRect(plot_rect, 10, 10)
 
         if not self.map_traces:
             painter.setPen(QtGui.QColor(APP_MUTED))
@@ -602,6 +818,8 @@ class BeaconMapWidget(QtWidgets.QWidget):
         for column_index in range(5):
             x_pos = inner.left() + (inner.width() * column_index / 4.0)
             painter.drawLine(QtCore.QPointF(x_pos, inner.top()), QtCore.QPointF(x_pos, inner.bottom()))
+
+        self._draw_satellite_background(painter)
 
         for trace in self.map_traces:
             if len(trace["x"]) < 2:
@@ -671,6 +889,12 @@ class BeaconMapWidget(QtWidgets.QWidget):
             QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
             "meters",
         )
+        if self.satellite_enabled:
+            painter.drawText(
+                QtCore.QRectF(plot_rect.left() + 14, plot_rect.top() + 12, 220, 16),
+                QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                WORLD_IMAGERY_ATTRIBUTION,
+            )
 
     def mousePressEvent(self, event):
         if event.button() != QtCore.Qt.LeftButton or not self.map_traces or self._data_bounds is None:
@@ -1055,6 +1279,10 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_definition_rows = []
         self.beacon_definition_table_updating = False
         self.beacon_selected_key = None
+        self.active_track_cut = None
+        self.preview_series_cache = {}
+        self.active_range_cache = {}
+        self.gps_trace_cache = {}
         self.generation_running = False
         self.closed = False
         self.preview_pool = QtCore.QThreadPool(self)
@@ -1091,13 +1319,13 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             QFrame#FloatingCard {
                 background: #161f2b;
                 border: 1px solid #273647;
-                border-radius: 28px;
+                border-radius: 12px;
             }
             QLabel {
                 background: transparent;
             }
             QLabel#CardTitle {
-                font-size: 17px;
+                font-size: 16px;
                 font-weight: 700;
                 color: #f4f7fb;
             }
@@ -1123,8 +1351,8 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 background: #1d2937;
                 color: #c7d5e3;
                 border: 1px solid #2f4256;
-                border-radius: 15px;
-                padding: 8px 12px;
+                border-radius: 8px;
+                padding: 7px 10px;
                 font-size: 11px;
                 font-weight: 600;
             }
@@ -1132,8 +1360,8 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 background: #1b2633;
                 color: #f4f7fb;
                 border: 1px solid #314356;
-                border-radius: 16px;
-                padding: 10px 12px;
+                border-radius: 8px;
+                padding: 8px 10px;
                 selection-background-color: #2f7cff;
             }
             QComboBox::drop-down {
@@ -1149,9 +1377,9 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 background: #1d2937;
                 color: #f4f7fb;
                 border: 1px solid #314356;
-                border-radius: 18px;
-                padding: 11px 16px;
-                font-size: 13px;
+                border-radius: 8px;
+                padding: 9px 12px;
+                font-size: 12px;
                 font-weight: 700;
             }
             QPushButton:hover, QToolButton:hover {
@@ -1179,7 +1407,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 background: #111821;
                 alternate-background-color: #111821;
                 border: 1px solid #273647;
-                border-radius: 20px;
+                border-radius: 8px;
                 outline: none;
                 gridline-color: #273647;
             }
@@ -1189,12 +1417,12 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 border: none;
                 border-right: 1px solid #273647;
                 border-bottom: 1px solid #273647;
-                padding: 10px 12px;
+                padding: 8px 10px;
                 font-size: 11px;
                 font-weight: 700;
             }
             QTreeWidget::item, QTableWidget::item {
-                padding: 10px 8px;
+                padding: 8px 8px;
                 border: none;
             }
             QTreeWidget::item:selected, QTableWidget::item:selected {
@@ -1234,14 +1462,29 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             }
             QProgressBar {
                 border: 1px solid #273647;
-                border-radius: 13px;
+                border-radius: 8px;
                 background: #111821;
                 text-align: center;
                 min-height: 14px;
             }
             QProgressBar::chunk {
                 background: #2f7cff;
-                border-radius: 12px;
+                border-radius: 7px;
+            }
+            QCheckBox {
+                spacing: 8px;
+                font-weight: 700;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #314356;
+                border-radius: 4px;
+                background: #1b2633;
+            }
+            QCheckBox::indicator:checked {
+                background: #2f7cff;
+                border-color: #2f7cff;
             }
             QStatusBar {
                 background: transparent;
@@ -1286,9 +1529,9 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 color: #94a7bd;
                 border: 1px solid #273647;
                 border-bottom: none;
-                border-top-left-radius: 18px;
-                border-top-right-radius: 18px;
-                padding: 10px 18px;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
+                padding: 9px 18px;
                 margin-right: 8px;
                 font-weight: 700;
             }
@@ -1492,7 +1735,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.motion_channel_combo.currentTextChanged.connect(self._on_motion_channel_changed)
 
         preview_controls.addWidget(self._label("Preview Channel"), 0, 0)
-        preview_controls.addWidget(self._label("Motion Channel"), 0, 1)
+        preview_controls.addWidget(self._label("Split Source"), 0, 1)
         preview_controls.addWidget(self.preview_channel_combo, 1, 0)
         preview_controls.addWidget(self.motion_channel_combo, 1, 1)
         preview_controls.setColumnStretch(0, 1)
@@ -1514,7 +1757,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
 
         self.split_card = FloatingCard(
             "Trim & Split",
-            "Split detects movement automatically. Select a row and drag on the graph to adjust it, or use + to add one.",
+            "Split defaults to the best detected drive state, RPM, or speed channel. Select a row and drag on the graph to adjust it, or use + to add one.",
         )
         right_layout.addWidget(self.split_card)
 
@@ -1579,24 +1822,34 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         )
         beacon_layout.addWidget(self.beacon_card, 1)
 
-        beacon_header = QtWidgets.QHBoxLayout()
-        beacon_header.setSpacing(10)
-        self.beacon_primary_mode_button = QtWidgets.QPushButton("Set Primary")
+        beacon_header = QtWidgets.QGridLayout()
+        beacon_header.setHorizontalSpacing(10)
+        beacon_header.setVerticalSpacing(10)
+        self.beacon_primary_mode_button = QtWidgets.QPushButton("Primary")
         self.beacon_primary_mode_button.setCheckable(True)
+        self._fit_button(self.beacon_primary_mode_button, "Draw or replace the start-finish lap beacon.")
         self.beacon_primary_mode_button.clicked.connect(lambda: self._set_beacon_draw_mode("replace_primary"))
-        self.beacon_secondary_mode_button = QtWidgets.QPushButton("Add Secondary")
+        self.beacon_secondary_mode_button = QtWidgets.QPushButton("Add Split")
         self.beacon_secondary_mode_button.setCheckable(True)
+        self._fit_button(self.beacon_secondary_mode_button, "Add another secondary split beacon.")
         self.beacon_secondary_mode_button.clicked.connect(lambda: self._set_beacon_draw_mode("add_secondary"))
-        self.beacon_replace_button = QtWidgets.QPushButton("Replace Selected")
+        self.beacon_replace_button = QtWidgets.QPushButton("Replace")
         self.beacon_replace_button.setCheckable(True)
+        self._fit_button(self.beacon_replace_button, "Replace the selected beacon row.")
         self.beacon_replace_button.clicked.connect(lambda: self._set_beacon_draw_mode("replace_selected"))
-        self.clear_beacon_button = QtWidgets.QPushButton("Clear All")
+        self.clear_beacon_button = QtWidgets.QPushButton("Clear")
+        self._fit_button(self.clear_beacon_button, "Clear all beacons from the selected files.")
         self.clear_beacon_button.clicked.connect(self._clear_selected_beacons)
-        beacon_header.addWidget(self.beacon_primary_mode_button)
-        beacon_header.addWidget(self.beacon_secondary_mode_button)
-        beacon_header.addWidget(self.beacon_replace_button)
-        beacon_header.addStretch(1)
-        beacon_header.addWidget(self.clear_beacon_button)
+        self._add_button_grid_row(
+            beacon_header,
+            [
+                self.beacon_primary_mode_button,
+                self.beacon_secondary_mode_button,
+                self.beacon_replace_button,
+                self.clear_beacon_button,
+            ],
+            0,
+        )
         self.beacon_card.add_layout(beacon_header)
 
         self.beacon_map_widget = BeaconMapWidget()
@@ -1610,18 +1863,56 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_hint.setWordWrap(True)
         self.beacon_card.body_layout.insertWidget(2, self.beacon_hint)
 
-        beacon_stats_layout = QtWidgets.QHBoxLayout()
-        beacon_stats_layout.setSpacing(10)
+        beacon_stats_layout = QtWidgets.QGridLayout()
+        beacon_stats_layout.setHorizontalSpacing(10)
+        beacon_stats_layout.setVerticalSpacing(8)
         self.beacon_files_chip = InfoChip("Files 0")
         self.beacon_primary_chip = InfoChip("Primary 0")
         self.beacon_secondary_chip = InfoChip("Secondary 0")
         self.beacon_laps_chip = InfoChip("Full Laps 0")
-        beacon_stats_layout.addWidget(self.beacon_files_chip)
-        beacon_stats_layout.addWidget(self.beacon_primary_chip)
-        beacon_stats_layout.addWidget(self.beacon_secondary_chip)
-        beacon_stats_layout.addWidget(self.beacon_laps_chip)
-        beacon_stats_layout.addStretch(1)
+        self._add_button_grid_row(
+            beacon_stats_layout,
+            [
+                self.beacon_files_chip,
+                self.beacon_primary_chip,
+                self.beacon_secondary_chip,
+                self.beacon_laps_chip,
+            ],
+            0,
+        )
         self.beacon_card.body_layout.insertLayout(3, beacon_stats_layout)
+
+        track_cut_controls = QtWidgets.QGridLayout()
+        track_cut_controls.setHorizontalSpacing(10)
+        track_cut_controls.setVerticalSpacing(10)
+        self.new_track_cut_button = QtWidgets.QPushButton("New Cut")
+        self._fit_button(self.new_track_cut_button, "Start a new beacon layout.")
+        self.new_track_cut_button.clicked.connect(self._new_track_cut)
+        self.load_track_cut_button = QtWidgets.QPushButton("Load Cut")
+        self._fit_button(self.load_track_cut_button, "Load a saved track cut JSON file.")
+        self.load_track_cut_button.clicked.connect(self._load_track_cut)
+        self.save_track_cut_button = QtWidgets.QPushButton("Save Cut")
+        self._fit_button(self.save_track_cut_button, "Save the shared beacon layout to JSON.")
+        self.save_track_cut_button.clicked.connect(self._save_track_cut)
+        self.satellite_toggle = QtWidgets.QCheckBox("Satellite")
+        self.satellite_toggle.setToolTip("Show satellite imagery behind the GPS map when network access is available.")
+        self.satellite_toggle.toggled.connect(self._refresh_beacon_editor)
+        self._add_button_grid_row(
+            track_cut_controls,
+            [
+                self.new_track_cut_button,
+                self.load_track_cut_button,
+                self.save_track_cut_button,
+                self.satellite_toggle,
+            ],
+            0,
+        )
+        self.beacon_card.body_layout.insertLayout(4, track_cut_controls)
+
+        self.track_cut_status = QtWidgets.QLabel("Track cut automation is off.")
+        self.track_cut_status.setObjectName("CardSubtitle")
+        self.track_cut_status.setWordWrap(True)
+        self.beacon_card.body_layout.insertWidget(5, self.track_cut_status)
 
         beacon_sidebar = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         beacon_sidebar.setChildrenCollapsible(False)
@@ -1637,18 +1928,28 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_list_summary.setWordWrap(True)
         self.beacon_list_card.add_widget(self.beacon_list_summary)
 
-        beacon_list_actions = QtWidgets.QHBoxLayout()
-        beacon_list_actions.setSpacing(10)
+        beacon_list_actions = QtWidgets.QGridLayout()
+        beacon_list_actions.setHorizontalSpacing(10)
+        beacon_list_actions.setVerticalSpacing(10)
         self.beacon_delete_button = QtWidgets.QPushButton("Delete")
+        self._fit_button(self.beacon_delete_button, "Delete the selected beacon.")
         self.beacon_delete_button.clicked.connect(self._delete_selected_beacon)
-        self.beacon_move_up_button = QtWidgets.QPushButton("Move Up")
+        self.beacon_move_up_button = QtWidgets.QPushButton("Up")
+        self._fit_button(self.beacon_move_up_button, "Move the selected secondary beacon up.", minimum_width=82)
         self.beacon_move_up_button.clicked.connect(lambda: self._move_selected_beacon(-1))
-        self.beacon_move_down_button = QtWidgets.QPushButton("Move Down")
+        self.beacon_move_down_button = QtWidgets.QPushButton("Down")
+        self._fit_button(self.beacon_move_down_button, "Move the selected secondary beacon down.", minimum_width=82)
         self.beacon_move_down_button.clicked.connect(lambda: self._move_selected_beacon(1))
-        beacon_list_actions.addWidget(self.beacon_delete_button)
-        beacon_list_actions.addWidget(self.beacon_move_up_button)
-        beacon_list_actions.addWidget(self.beacon_move_down_button)
-        beacon_list_actions.addStretch(1)
+        self._add_button_grid_row(
+            beacon_list_actions,
+            [
+                self.beacon_delete_button,
+                self.beacon_move_up_button,
+                self.beacon_move_down_button,
+            ],
+            0,
+            columns=3,
+        )
         self.beacon_list_card.add_layout(beacon_list_actions)
 
         self.beacon_definition_table = BeaconDefinitionTableWidget()
@@ -1661,7 +1962,6 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             "Lap Preview",
             "Rows below are full laps only: each one runs from one primary start-finish crossing to the next within a file.",
         )
-        self.beacon_table_card.setMinimumWidth(560)
         beacon_sidebar.addWidget(self.beacon_table_card)
 
         self.beacon_summary = QtWidgets.QLabel("Draw a primary start-finish beacon to preview laps.")
@@ -1674,8 +1974,8 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         beacon_sidebar.setStretchFactor(0, 42)
         beacon_sidebar.setStretchFactor(1, 58)
         beacon_sidebar.setSizes([260, 420])
-        beacon_layout.setStretch(0, 100)
-        beacon_layout.setStretch(1, 56)
+        beacon_layout.setStretch(0, 58)
+        beacon_layout.setStretch(1, 42)
 
         self._set_editor_enabled(False, single_preview=False)
         self._sync_beacon_draw_mode_buttons()
@@ -1700,6 +2000,21 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         label = QtWidgets.QLabel(text)
         label.setObjectName("FieldLabel")
         return label
+
+    def _fit_button(self, button, tooltip="", minimum_width=112):
+        if tooltip:
+            button.setToolTip(tooltip)
+        button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        text_width = button.fontMetrics().horizontalAdvance(button.text())
+        button.setMinimumWidth(max(minimum_width, text_width + 34))
+        button.setMinimumHeight(40)
+        return button
+
+    def _add_button_grid_row(self, layout, widgets, row, columns=4):
+        for index, widget in enumerate(widgets):
+            layout.addWidget(widget, row, index % columns)
+        for column in range(columns):
+            layout.setColumnStretch(column, 1)
 
     def _bind_shortcuts(self):
         undo_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Undo, self)
@@ -1749,6 +2064,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             "current_id": self.current_preview_id,
             "next_item_number": self.next_item_number,
             "keep_loaded_previews": keep_loaded_previews,
+            "active_track_cut": copy.deepcopy(self.active_track_cut),
         }
 
     def _push_undo_state(self):
@@ -1766,6 +2082,10 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.current_preview_id = None
         self.pending_segment_active = False
         self.pending_segment_values = [None, None]
+        self.active_track_cut = copy.deepcopy(snapshot.get("active_track_cut"))
+        self.preview_series_cache.clear()
+        self.active_range_cache.clear()
+        self.gps_trace_cache.clear()
 
         for item in snapshot["items"]:
             self.file_items[item.item_id] = item
@@ -1788,6 +2108,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
 
         self._on_queue_selection_changed()
         self._update_undo_button_state()
+        self._update_track_cut_status()
 
         if not snapshot["keep_loaded_previews"]:
             for item in self.file_items.values():
@@ -1946,6 +2267,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         for item in self.file_items.values():
             if item.detected_type != "CAN":
                 continue
+            self._clear_preview_caches_for_item(item.item_id)
             item.preview_log = None
             item.preview_channels = []
             item.preview_error = ""
@@ -1959,6 +2281,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         for item in self.file_items.values():
             self.preview_token_counter += 1
             item.preview_token = self.preview_token_counter
+            self._clear_preview_caches_for_item(item.item_id)
             item.preview_log = None
             item.preview_channels = []
             item.preview_error = ""
@@ -2004,6 +2327,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         item.preview_error = ""
         self.preview_token_counter += 1
         item.preview_token = self.preview_token_counter
+        self._clear_preview_caches_for_item(item.item_id)
         self._refresh_queue_row(item.item_id)
 
         if show_placeholder:
@@ -2049,13 +2373,16 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         item.duration = preview_log.duration()
         item.status = "Preview Ready"
         item.preview_error = ""
+        self._clear_preview_caches_for_item(item_id)
 
         if item.settings.preview_channel not in item.preview_channels:
             item.settings.preview_channel = preview_log.infer_speed_channel() or (item.preview_channels[0] if item.preview_channels else "")
         if item.settings.motion_channel not in item.preview_channels:
-            item.settings.motion_channel = preview_log.infer_speed_channel() or item.settings.preview_channel
+            item.settings.motion_channel = preview_log.infer_split_channel() or item.settings.preview_channel
         if not item.settings.segment_ranges and item.derived_from is not None:
             item.settings.segment_ranges = [(preview_log.start(), preview_log.end())]
+        if self.active_track_cut is not None:
+            self._apply_track_cut_to_items(self.active_track_cut, [item], refresh=False)
 
         self._refresh_queue_row(item_id)
         selected_items = self._selected_items()
@@ -2092,6 +2419,10 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_move_down_button.setEnabled(beacon_enabled)
         self.beacon_definition_table.setEnabled(beacon_enabled)
         self.clear_beacon_button.setEnabled(beacon_enabled)
+        self.new_track_cut_button.setEnabled(beacon_enabled)
+        self.load_track_cut_button.setEnabled(True)
+        self.save_track_cut_button.setEnabled(beacon_enabled)
+        self.satellite_toggle.setEnabled(beacon_enabled)
         self._refresh_beacon_action_state()
 
     def _mark_metadata_dirty(self, field_name):
@@ -2147,6 +2478,235 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         finally:
             self.editor_loading = False
 
+    def _clear_preview_caches_for_item(self, item_id):
+        self.preview_series_cache = {
+            cache_key: value
+            for cache_key, value in self.preview_series_cache.items()
+            if cache_key[0] != item_id
+        }
+        self.active_range_cache = {
+            cache_key: value
+            for cache_key, value in self.active_range_cache.items()
+            if cache_key[0] != item_id
+        }
+        self.gps_trace_cache.pop(item_id, None)
+
+    def _cached_preview_series(self, item, channel_name):
+        if item.preview_log is None or not channel_name:
+            return [], []
+        cache_key = (item.item_id, item.preview_token, channel_name)
+        cached = self.preview_series_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        channel = item.preview_log.get_channel(channel_name)
+        series = preview_series_for_channel(channel)
+        self.preview_series_cache[cache_key] = series
+        return series
+
+    def _cached_active_range(self, item, channel_name):
+        if item.preview_log is None or not channel_name:
+            return None, None
+        cache_key = (item.item_id, item.preview_token, channel_name)
+        cached = self.active_range_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        channel = item.preview_log.get_channel(channel_name)
+        active_range = detect_active_range(channel)
+        self.active_range_cache[cache_key] = active_range
+        return active_range
+
+    def _gps_trace_for_item(self, item):
+        if item.preview_log is None:
+            raise ValueError("Preview is still loading.")
+        cached = self.gps_trace_cache.get(item.item_id)
+        if cached is not None and cached[0] == item.preview_token:
+            if cached[2]:
+                raise ValueError(cached[2])
+            return cached[1]
+        try:
+            gps_trace = build_gps_trace(item.preview_log)
+        except Exception as exc:
+            error_message = str(exc)
+            self.gps_trace_cache[item.item_id] = (item.preview_token, None, error_message)
+            raise ValueError(error_message) from exc
+        self.gps_trace_cache[item.item_id] = (item.preview_token, gps_trace, "")
+        return gps_trace
+
+    def _selected_track_cut_name(self):
+        if self.active_track_cut is None:
+            return ""
+        track_cut_name = self.active_track_cut.get("name", "").strip()
+        if track_cut_name:
+            return track_cut_name
+        track_cut_path = self.active_track_cut.get("path", "").strip()
+        if track_cut_path:
+            return Path(track_cut_path).stem
+        return "Unsaved Track Cut"
+
+    def _update_track_cut_status(self):
+        if self.active_track_cut is None:
+            self.track_cut_status.setText("Track cut automation is off.")
+            return
+        track_cut_name = self._selected_track_cut_name()
+        secondary_count = len(self.active_track_cut.get("secondary_lines", []) or [])
+        self.track_cut_status.setText(
+            "%s is active and will auto-apply to newly loaded files. Primary plus %d secondary split line(s)."
+            % (track_cut_name, secondary_count)
+        )
+
+    def _shared_track_cut_definition(self, items):
+        shared_primary = self._shared_beacon_line(items)
+        if shared_primary is None:
+            return None
+        shared_secondary = self._shared_secondary_beacon_lines(items)
+        if shared_secondary is None:
+            return None
+        return {
+            "version": 1,
+            "name": self._selected_track_cut_name(),
+            "primary_line": shared_primary,
+            "secondary_lines": list(shared_secondary),
+        }
+
+    def _sync_active_track_cut_from_selection(self, items=None):
+        selected_items = items if items is not None else self._selected_items()
+        if not selected_items:
+            self._update_track_cut_status()
+            return
+        shared_track_cut = self._shared_track_cut_definition(selected_items)
+        if shared_track_cut is not None:
+            if self.active_track_cut is not None:
+                shared_track_cut["path"] = self.active_track_cut.get("path", "")
+                if not shared_track_cut["name"]:
+                    shared_track_cut["name"] = self.active_track_cut.get("name", "")
+            self.active_track_cut = shared_track_cut
+        self._update_track_cut_status()
+
+    def _apply_track_cut_to_items(self, track_cut, items, *, push_undo=False, refresh=True):
+        if not items:
+            return 0, 0
+        gps_pairs, _skipped = self._gps_traces_for_items(items)
+        if not gps_pairs:
+            return 0, 0
+        if push_undo:
+            self._push_undo_state()
+
+        primary_line = tuple(track_cut["primary_line"])
+        secondary_lines = [tuple(geo_line) for geo_line in track_cut.get("secondary_lines", []) or []]
+        traces = [trace for _item, trace in gps_pairs]
+        _preview_rows, primary_crossings = beacon_preview_rows(traces, primary_line)
+        secondary_crossings = self._secondary_crossings_for_lines(traces, secondary_lines) if secondary_lines else {}
+
+        total_primary = 0
+        total_secondary = 0
+        for item, trace in gps_pairs:
+            item.settings.beacon_line = primary_line
+            item.settings.beacon_markers = [crossing.time for crossing in primary_crossings.get(trace.name, [])]
+            item.settings.secondary_beacon_lines = list(secondary_lines)
+            item.settings.secondary_beacon_markers = []
+            for line_index in range(len(secondary_lines)):
+                markers = [
+                    crossing.time
+                    for crossing_index, crossing in secondary_crossings.get(trace.name, [])
+                    if crossing_index == line_index
+                ]
+                item.settings.secondary_beacon_markers.append(markers)
+                total_secondary += len(markers)
+            total_primary += len(item.settings.beacon_markers)
+
+        self.active_track_cut = {
+            "version": track_cut.get("version", 1),
+            "name": track_cut.get("name", "").strip(),
+            "path": track_cut.get("path", "").strip(),
+            "primary_line": primary_line,
+            "secondary_lines": list(secondary_lines),
+        }
+        self._update_track_cut_status()
+        if refresh:
+            self._refresh_beacon_editor()
+        return total_primary, total_secondary
+
+    def _new_track_cut(self):
+        selected_items = self._selected_items()
+        if selected_items:
+            self._push_undo_state()
+            for item in selected_items:
+                item.settings.beacon_line = None
+                item.settings.beacon_markers = []
+                item.settings.secondary_beacon_lines = []
+                item.settings.secondary_beacon_markers = []
+            self.beacon_selected_key = None
+            self.beacon_draw_mode = "replace_primary"
+            self._sync_beacon_draw_mode_buttons()
+            self._refresh_beacon_editor()
+        self.active_track_cut = None
+        self._update_track_cut_status()
+        self.progress_summary.setText("Started a new track cut. Draw a new primary line or load a saved config.")
+
+    def _load_track_cut(self):
+        path, _selected = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Load track cut",
+            "",
+            TRACK_CUT_FILE_FILTER,
+        )
+        if not path:
+            return
+        track_cut = load_track_cut_config(path)
+        self.active_track_cut = track_cut
+        self._update_track_cut_status()
+        selected_items = self._selected_items()
+        if selected_items:
+            primary_count, secondary_count = self._apply_track_cut_to_items(track_cut, selected_items, push_undo=True)
+            self.progress_summary.setText(
+                "Loaded %s and applied %d primary plus %d secondary crossing(s)."
+                % (self._selected_track_cut_name(), primary_count, secondary_count)
+            )
+        else:
+            self.active_track_cut = track_cut
+            self._update_track_cut_status()
+            self.progress_summary.setText(
+                "Loaded %s. It will auto-apply to newly loaded files with GPS."
+                % self._selected_track_cut_name()
+            )
+
+    def _save_track_cut(self):
+        selected_items = self._selected_items()
+        shared_track_cut = self._shared_track_cut_definition(selected_items)
+        if shared_track_cut is None:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No Shared Track Cut",
+                "Select file(s) that share one primary beacon and one shared secondary set before saving a track cut.",
+            )
+            return
+        default_name = self._selected_track_cut_name() or "track_cut"
+        default_path = str(Path(self.output_edit.text().strip() or os.getcwd()) / ("%s.json" % default_name.replace(" ", "_")))
+        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save track cut",
+            default_path,
+            TRACK_CUT_FILE_FILTER,
+        )
+        if not path:
+            return
+        saved_path = save_track_cut_config(
+            path,
+            shared_track_cut["primary_line"],
+            shared_track_cut["secondary_lines"],
+            name=default_name,
+            source_path=selected_items[0].path if selected_items else "",
+        )
+        self.active_track_cut = build_track_cut_config(
+            shared_track_cut["primary_line"],
+            shared_track_cut["secondary_lines"],
+            name=default_name,
+            source_path=selected_items[0].path if selected_items else "",
+        )
+        self.active_track_cut["path"] = saved_path
+        self._update_track_cut_status()
+        self.progress_summary.setText("Saved %s." % saved_path)
+
     def _gps_traces_for_items(self, items):
         gps_pairs = []
         skipped = []
@@ -2155,7 +2715,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 skipped.append((item.name, "Preview is still loading."))
                 continue
             try:
-                gps_trace = build_gps_trace(item.preview_log)
+                gps_trace = self._gps_trace_for_item(item)
             except Exception as exc:
                 skipped.append((item.name, str(exc)))
                 continue
@@ -2222,6 +2782,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_move_down_button.setEnabled(
             can_reorder_secondary and secondary_index is not None and secondary_index < (secondary_count - 1)
         )
+        self.save_track_cut_button.setEnabled(self._shared_track_cut_definition(selected_items) is not None)
         if not has_selected_definition and self._current_beacon_mode() == "replace_selected":
             self.beacon_draw_mode = "replace_primary"
             self._sync_beacon_draw_mode_buttons()
@@ -2253,12 +2814,47 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             sum(longitudes) / max(1, len(longitudes)),
         )
 
+    def _satellite_bounds(self, gps_pairs):
+        latitudes = []
+        longitudes = []
+        for _item, trace in gps_pairs:
+            latitudes.extend(trace.latitudes)
+            longitudes.extend(trace.longitudes)
+        if not latitudes or not longitudes:
+            return None
+        return (
+            min(latitudes),
+            max(latitudes),
+            min(longitudes),
+            max(longitudes),
+        )
+
     def _secondary_crossings_for_lines(self, traces, geo_lines):
         crossings_by_file = {}
         for trace in traces:
+            if not geo_lines:
+                crossings_by_file[trace.name] = []
+                continue
+            reference_latitude = (
+                sum(trace.latitudes[: min(12, len(trace.latitudes))]) / max(1, min(12, len(trace.latitudes)))
+            )
+            reference_longitude = (
+                sum(trace.longitudes[: min(12, len(trace.longitudes))]) / max(1, min(12, len(trace.longitudes)))
+            )
+            projected_x, projected_y = project_trace(trace, reference_latitude, reference_longitude)
             crossings = []
             for line_index, geo_line in enumerate(geo_lines or []):
-                crossings.extend((line_index, crossing) for crossing in detect_beacon_crossings(trace, geo_line))
+                crossings.extend(
+                    (line_index, crossing)
+                    for crossing in detect_projected_beacon_crossings(
+                        trace,
+                        projected_x,
+                        projected_y,
+                        geo_line,
+                        reference_latitude,
+                        reference_longitude,
+                    )
+                )
             crossings_by_file[trace.name] = crossings
         return crossings_by_file
 
@@ -2269,6 +2865,20 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                 if 0 <= line_index < len(totals):
                     totals[line_index] += 1
         return totals
+
+    def _crossing_consistency_note(self, counts, *, require_full_lap=False):
+        if not counts:
+            return "No crossings detected yet."
+        minimum_count = min(counts)
+        maximum_count = max(counts)
+        if minimum_count == maximum_count:
+            if require_full_lap and minimum_count < 2:
+                return "Crossings match, but each file still needs at least two primary hits for full laps."
+            return "Crossings are consistent across the current selection."
+        return "Crossings vary by file from %d to %d. Reposition this line for a more consistent cut." % (
+            minimum_count,
+            maximum_count,
+        )
 
     def _build_beacon_definition_rows(
         self,
@@ -2281,6 +2891,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         rows = []
         file_count = len(gps_pairs)
         if primary_line is not None:
+            primary_counts = [len(primary_crossings_by_file.get(trace.name, [])) for _item, trace in gps_pairs]
             rows.append(
                 BeaconDefinitionRow(
                     key=("primary", None),
@@ -2288,7 +2899,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                     role="Primary",
                     file_count=file_count,
                     crossing_count=sum(len(crossings) for crossings in primary_crossings_by_file.values()),
-                    notes="Defines the lap boundaries used by the preview list.",
+                    notes=self._crossing_consistency_note(primary_counts, require_full_lap=True),
                 )
             )
 
@@ -2296,6 +2907,11 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             self._secondary_crossing_totals(secondary_lines or [], secondary_crossings_by_file),
             start=1,
         ):
+            split_counts = []
+            for _item, trace in gps_pairs:
+                split_counts.append(
+                    sum(1 for crossing_index, _crossing in secondary_crossings_by_file.get(trace.name, []) if crossing_index == (line_index - 1))
+                )
             rows.append(
                 BeaconDefinitionRow(
                     key=("secondary", line_index - 1),
@@ -2303,7 +2919,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
                     role="Secondary",
                     file_count=file_count,
                     crossing_count=crossing_total,
-                    notes="Intermediate split beacon for distance synchronization.",
+                    notes=self._crossing_consistency_note(split_counts),
                 )
             )
         return rows
@@ -2454,6 +3070,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         )
 
         reference_latitude, reference_longitude = self._beacon_reference(gps_pairs)
+        satellite_bounds = self._satellite_bounds(gps_pairs)
         map_traces = []
         primary_crossings_total = 0
         secondary_crossings_total = 0
@@ -2558,6 +3175,10 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             placeholder=active_placeholder,
             overlay_lines=overlay_lines,
             pending_line_color=self._current_beacon_line_color(),
+            satellite_enabled=self.satellite_toggle.isChecked(),
+            satellite_bounds=satellite_bounds,
+            reference_latitude=reference_latitude,
+            reference_longitude=reference_longitude,
         )
 
         full_lap_count = len(preview_rows)
@@ -2606,7 +3227,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             beacon_list_summary = "No beacons are saved yet. Start by drawing a primary start-finish line."
         else:
             beacon_list_summary = (
-                "Select a beacon row to highlight it on the map, then use Replace Selected or Delete Selected to fine tune it."
+                "Select a beacon row to highlight it on the map, then use Replace Selected, Delete, or Move Up/Down to fine tune it."
             )
 
         self.beacon_summary.setText(summary)
@@ -2617,6 +3238,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_laps_chip.setText("Full Laps %d" % full_lap_count)
         self._populate_beacon_definition_table(beacon_definition_rows)
         self._populate_beacon_table(preview_rows)
+        self._update_track_cut_status()
 
     def _refresh_beacon_editor(self):
         selected_items = self._selected_items()
@@ -2661,6 +3283,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             item.settings.beacon_markers = [crossing.time for crossing in primary_crossings_by_file.get(trace.name, [])]
 
         self._refresh_beacon_editor()
+        self._sync_active_track_cut_from_selection(selected_items)
         applied_files = len(gps_pairs)
         applied_beacons = sum(len(item.settings.beacon_markers) for item, _trace in gps_pairs)
         self.progress_summary.setText(
@@ -2689,6 +3312,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             )
 
         self._refresh_beacon_editor()
+        self._sync_active_track_cut_from_selection(selected_items)
         applied_files = len(gps_pairs)
         applied_beacons = sum(len(crossings_by_file.get(trace.name, [])) for _item, trace in gps_pairs)
         self.progress_summary.setText(
@@ -2744,6 +3368,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             item.settings.secondary_beacon_markers = secondary_markers
 
         self._refresh_beacon_editor()
+        self._sync_active_track_cut_from_selection(selected_items)
         self.progress_summary.setText("Replaced %s across %d selected file(s)." % (selected_definition.label, len(gps_pairs)))
 
     def _delete_selected_beacon(self):
@@ -2768,6 +3393,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             self.beacon_draw_mode = "replace_primary"
             self._sync_beacon_draw_mode_buttons()
             self._refresh_beacon_editor()
+            self._sync_active_track_cut_from_selection(selected_items)
             self.progress_summary.setText("Deleted the shared primary start-finish beacon.")
             return
 
@@ -2785,6 +3411,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             item.settings.secondary_beacon_markers = secondary_markers
         self.beacon_selected_key = None
         self._refresh_beacon_editor()
+        self._sync_active_track_cut_from_selection(selected_items)
         self.progress_summary.setText("Deleted %s from the selected file(s)." % selected_definition.label)
 
     def _move_selected_beacon(self, step):
@@ -2829,6 +3456,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
 
         self.beacon_selected_key = ("secondary", target_index)
         self._refresh_beacon_editor()
+        self._sync_active_track_cut_from_selection(selected_items)
         direction_label = "up" if step < 0 else "down"
         self.progress_summary.setText("Moved %s %s in the secondary beacon order." % (selected_definition.label, direction_label))
 
@@ -2846,6 +3474,8 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         self.beacon_draw_mode = "replace_primary"
         self._sync_beacon_draw_mode_buttons()
         self._refresh_beacon_editor()
+        self.active_track_cut = None
+        self._update_track_cut_status()
         self.progress_summary.setText("Cleared saved beacons from %d selected file(s)." % len(selected_items))
 
     def _on_beacon_line_drawn(self, start_x, start_y, end_x, end_y):
@@ -3163,6 +3793,8 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         if len(selected_items) != 1 or selected_items[0].preview_log is None:
             return
         item = selected_items[0]
+        if not item.settings.motion_channel or item.settings.motion_channel not in item.preview_channels:
+            item.settings.motion_channel = item.preview_log.infer_split_channel() or item.settings.preview_channel
         motion_channel = item.preview_log.get_channel(item.settings.motion_channel)
         split_ranges = detect_split_ranges(motion_channel)
         if not split_ranges:
@@ -3174,7 +3806,9 @@ class MotecQtWindow(QtWidgets.QMainWindow):
         item.settings.segment_ranges = split_ranges
         self._populate_segment_table(item.settings.segment_ranges)
         self._show_single_item_preview(item)
-        self.progress_summary.setText("Split found %d segment(s)." % len(split_ranges))
+        self.progress_summary.setText(
+            "Split found %d segment(s) using %s." % (len(split_ranges), item.settings.motion_channel or "the selected source")
+        )
 
     def _reset_selected_ranges(self):
         selected_items = self._selected_items()
@@ -3286,16 +3920,16 @@ class MotecQtWindow(QtWidgets.QMainWindow):
 
         preview_channel = item.preview_log.get_channel(item.settings.preview_channel)
         motion_channel = item.preview_log.get_channel(item.settings.motion_channel)
-        times, values = preview_series_for_channel(preview_channel)
+        times, values = self._cached_preview_series(item, item.settings.preview_channel)
 
         selected_descriptor = self._selected_segment_descriptor()
         selected_segment_index = None
         if selected_descriptor is not None and selected_descriptor[0] == "existing":
             selected_segment_index = selected_descriptor[1]
 
-        active_start, active_end = detect_active_range(motion_channel)
+        active_start, active_end = self._cached_active_range(item, item.settings.motion_channel)
         subtitle = (
-            "Motion: %s  •  Active window: %s"
+            "Split source: %s  •  Active window: %s"
             % (
                 item.settings.motion_channel or item.settings.preview_channel,
                 "waiting"
@@ -3417,7 +4051,7 @@ class MotecQtWindow(QtWidgets.QMainWindow):
             return False
 
         try:
-            load_channel_unit_chart(self.unit_chart_edit.text().strip())
+            load_channel_unit_chart_cached(self.unit_chart_edit.text().strip())
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Invalid Channel Chart", str(exc))
             return False

@@ -15,11 +15,13 @@ AIM support is implemented with [`libxrk`](https://github.com/m3rlin45/libxrk), 
 - Added a cleaner desktop GUI with clearer layout and better input flow.
 - Rebuilt the GUI around a dark, preview-first workflow with large plotting, trim/split controls, and batch metadata editing.
 - Added GPS beacon placement with a primary start-finish beacon plus optional secondary split beacons in the generated `.ldx` sidecar.
+- Added reusable track cut configs so a shared primary/secondary beacon layout can be saved to JSON and auto-applied to future files.
+- Added optional satellite imagery behind the GPS beacon map for easier visual line placement.
 - Added AIM `.xrk/.xrz` import support and conversion into MoTeC `.ld`.
 - Added drag-and-drop file intake and per-file progress/status inside the file list.
 - Made the file picker react to the selected input type so it filters for the right files automatically.
 - Hardened the parsers so missing or malformed samples are skipped more gracefully.
-- Improved conversion performance by avoiding repeated NumPy appends while writing MoTeC channels.
+- Improved Qt loading and export performance with cached preview assets, less copying during export, and faster segment/beacon processing paths.
 - Added build files for Windows and macOS packaging with PyInstaller.
 
 ## Requirements
@@ -60,9 +62,12 @@ A full PySide6 version of the app now lives in [motec_log_generator_qt.py](motec
 - A real file queue with drag-and-drop and automatic preview loading
 - A large speed-preview graph with drag-to-edit segment ranges
 - The split table workflow with `+`, `-`, auto split, reset, and `Make Files`
+- Auto split defaults to the best detected drive state, RPM, or speed source instead of only relying on speed
 - All MoTeC metadata fields in the editor panel
 - A GPS beacon editor with one primary start-finish beacon plus any number of secondary split beacons
 - Beacon list editing so you can select, replace, delete, or reorder secondary beacons while previewing laps
+- Save and load reusable track cut JSON files so the same beacon layout can be applied to new sessions automatically
+- Optional satellite imagery behind the GPS map for easier manual beacon placement
 - Live conversion through the existing backend into `.ld` files
 
 Install the optional Qt dependency:
